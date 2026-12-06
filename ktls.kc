@@ -1,0 +1,7 @@
+// ktls.kc -- package entry point. After `kcs install` (in this directory), any KingCobra program can use KTLS with:
+//
+//     import "ktls.kc";
+//
+// This pulls in the whole library (src/ktls.kc) and its kt_* functions, compiled straight into your program.
+// To get libktls as a shared library for C/Python/etc. instead, run `kcs build --release` here (-> build/release/ktls.so).
+import "src/ktls.kc";

@@ -1,0 +1,11 @@
+[package]
+name = "ktls"
+version = "1.2.0"
+entry = "src/ktls.kc"
+kind = "shared"
+
+[build]
+include = ["src"]
+flags = ["-ffreestanding"]
+opt = 1
+out-dir = "build"

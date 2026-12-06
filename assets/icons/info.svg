@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" font-family="'Segoe UI',Inter,Helvetica,Arial,sans-serif">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#60a5fa"/><stop offset="1" stop-color="#6366f1"/></linearGradient><clipPath id="c"><rect width="64" height="64" rx="16"/></clipPath></defs>
+<rect width="64" height="64" rx="16" fill="url(#g)"/>
+<rect x="1" y="1" width="62" height="62" rx="15" fill="none" stroke="#fff" stroke-opacity=".25"/>
+<g clip-path="url(#c)"><rect x="-30" y="-10" width="18" height="90" fill="#fff" opacity=".28" transform="rotate(20 32 32)"><animate attributeName="x" values="-30;90;90" keyTimes="0;.45;1" dur="4.5s" begin="0s" repeatCount="indefinite"/></rect></g>
+<g><animateTransform attributeName="transform" type="translate" values="0 0;0 -1.6;0 0" dur="3.2s" repeatCount="indefinite" calcMode="spline" keySplines=".45 0 .55 1;.45 0 .55 1" keyTimes="0;.5;1"/>
+<g transform="translate(16 16) scale(1.3333)" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></g></g>
+</svg>
