@@ -1,0 +1,18 @@
+// Uses KTLS from KingCobra:   kcs run examples/kc/hash.kc     (needs `kcs install` of this package first)
+import "ktls.kc";
+
+fn hex(b: *u8, n: int) {
+    let d = "0123456789abcdef";
+    var line: u8[129];
+    for (i in 0..n) { line[2 * i] = d[(b[i] >> 4) & 15]; line[2 * i + 1] = d[b[i] & 15]; }
+    line[2 * n] = 0;
+    println(&line[0]);
+}
+
+fn main() -> int {
+    var out: u8[32];
+    kt_sha256("abc", 3, &out[0]);
+    hex(&out[0], 32);                       // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    println(kt_version());
+    return 0;
+}

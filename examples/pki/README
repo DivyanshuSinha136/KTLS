@@ -1,0 +1,2 @@
+TEST ONLY keys for the examples. Never use these for anything real: the private seed is public.
+Valid for ~10 years from 2026-11-30 (fixed clock used by the examples: kt_ctx_set_time).
