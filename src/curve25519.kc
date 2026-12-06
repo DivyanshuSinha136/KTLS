@@ -1,0 +1,267 @@
+// curve25519.kc -- GF(2^255-19) arithmetic (16 limbs of 16 bits, int64), X25519 (RFC 7748)
+// and Ed25519 (RFC 8032). Straight-line, branch-free on secrets (selects use masks).
+import "util.kc";
+import "consts.kc";
+import "sha2.kc";
+
+static fn fe_car(o: *int) {
+    for (i in 0..16) {
+        o[i] += 65536;
+        let c = o[i] >> 16;
+        if (i < 15) { o[i + 1] += c - 1; } else { o[0] += 38 * (c - 1); }
+        o[i] -= c << 16;
+    }
+}
+static fn fe_sel(p: *int, q: *int, b: int) {            // swap p,q when b == 1
+    let c = ~(b - 1);
+    for (i in 0..16) { let t = c & (p[i] ^ q[i]); p[i] ^= t; q[i] ^= t; }
+}
+static fn fe_pack(o: *u8, n: *int) {
+    var m: int[16];
+    var t: int[16];
+    for (i in 0..16) { t[i] = n[i]; }
+    fe_car(&t[0]); fe_car(&t[0]); fe_car(&t[0]);
+    for (j in 0..2) {
+        m[0] = t[0] - 0xffed;
+        for (i in 1..15) { m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1); m[i - 1] &= 0xffff; }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        let b = (m[15] >> 16) & 1;
+        m[14] &= 0xffff;
+        fe_sel(&t[0], &m[0], 1 - b);
+    }
+    for (i in 0..16) { o[2 * i] = t[i] & 255; o[2 * i + 1] = (t[i] >> 8) & 255; }
+}
+static fn fe_unpack(o: *int, n: *u8) {
+    for (i in 0..16) { o[i] = n[2 * i] + (n[2 * i + 1] << 8); }
+    o[15] &= 0x7fff;
+}
+static fn fe_add(o: *int, a: *int, b: *int) { for (i in 0..16) { o[i] = a[i] + b[i]; } }
+static fn fe_sub(o: *int, a: *int, b: *int) { for (i in 0..16) { o[i] = a[i] - b[i]; } }
+static fn fe_mul(o: *int, a: *int, b: *int) {
+    var t: int[31];
+    for (i in 0..16) { for (j in 0..16) { t[i + j] += a[i] * b[j]; } }
+    for (i in 0..15) { t[i] += 38 * t[i + 16]; }
+    for (i in 0..16) { o[i] = t[i]; }
+    fe_car(o); fe_car(o);
+}
+static fn fe_sq(o: *int, a: *int) { fe_mul(o, a, a); }
+static fn fe_set(r: *int, a: *int) { for (i in 0..16) { r[i] = a[i]; } }
+static fn fe_inv(o: *int, inp: *int) {
+    var c: int[16];
+    fe_set(&c[0], inp);
+    var a = 253;
+    while (a >= 0) { fe_sq(&c[0], &c[0]); if (a != 2 && a != 4) { fe_mul(&c[0], &c[0], inp); } a--; }
+    fe_set(o, &c[0]);
+}
+static fn fe_pow2523(o: *int, inp: *int) {
+    var c: int[16];
+    fe_set(&c[0], inp);
+    var a = 250;
+    while (a >= 0) { fe_sq(&c[0], &c[0]); if (a != 1) { fe_mul(&c[0], &c[0], inp); } a--; }
+    fe_set(o, &c[0]);
+}
+static fn fe_par(a: *int) -> int { var d: u8[32]; fe_pack(&d[0], a); return d[0] & 1; }
+static fn fe_neq(a: *int, b: *int) -> int {
+    var c: u8[32]; var d: u8[32];
+    fe_pack(&c[0], a); fe_pack(&d[0], b);
+    return 1 - kct_eq(&c[0], &d[0], 32);
+}
+
+// ---------------------------------------------------------------- X25519
+static fn x25519(q: *u8, n: *u8, p: *u8) {
+    var z: u8[32];
+    var x: int[80];
+    var a: int[16]; var b: int[16]; var c: int[16]; var d: int[16]; var e: int[16]; var f: int[16];
+    var c121665: int[16];
+    c121665[0] = 0xdb41; c121665[1] = 1;
+    for (i in 0..31) { z[i] = n[i]; }
+    z[31] = (n[31] & 127) | 64;
+    z[0] = z[0] & 248;
+    fe_unpack(&x[0], p);
+    for (i in 0..16) { b[i] = x[i]; d[i] = 0; a[i] = 0; c[i] = 0; }
+    a[0] = 1; d[0] = 1;
+    var i = 254;
+    while (i >= 0) {
+        let r = (z[i >> 3] >> (i & 7)) & 1;
+        fe_sel(&a[0], &b[0], r); fe_sel(&c[0], &d[0], r);
+        fe_add(&e[0], &a[0], &c[0]); fe_sub(&a[0], &a[0], &c[0]);
+        fe_add(&c[0], &b[0], &d[0]); fe_sub(&b[0], &b[0], &d[0]);
+        fe_sq(&d[0], &e[0]); fe_sq(&f[0], &a[0]);
+        fe_mul(&a[0], &c[0], &a[0]); fe_mul(&c[0], &b[0], &e[0]);
+        fe_add(&e[0], &a[0], &c[0]); fe_sub(&a[0], &a[0], &c[0]);
+        fe_sq(&b[0], &a[0]); fe_sub(&c[0], &d[0], &f[0]);
+        fe_mul(&a[0], &c[0], &c121665[0]); fe_add(&a[0], &a[0], &d[0]);
+        fe_mul(&c[0], &c[0], &a[0]); fe_mul(&a[0], &d[0], &f[0]);
+        fe_mul(&d[0], &b[0], &x[0]); fe_sq(&b[0], &e[0]);
+        fe_sel(&a[0], &b[0], r); fe_sel(&c[0], &d[0], r);
+        i--;
+    }
+    for (k in 0..16) { x[k + 16] = a[k]; x[k + 32] = c[k]; x[k + 48] = b[k]; x[k + 64] = d[k]; }
+    fe_inv(&x[32], &x[32]);
+    fe_mul(&x[16], &x[16], &x[32]);
+    fe_pack(q, &x[16]);
+    kwipe(&z[0], 32);
+}
+static fn x25519_base(q: *u8, n: *u8) { var g: u8[32]; g[0] = 9; x25519(q, n, &g[0]); }
+
+// ---------------------------------------------------------------- Ed25519
+// A point is 64 ints: X, Y, Z, T of 16 limbs each (extended twisted-Edwards coordinates).
+static fn ge_add(p: *int, q: *int) {
+    var a: int[16]; var b: int[16]; var c: int[16]; var d: int[16]; var t: int[16];
+    var e: int[16]; var f: int[16]; var g: int[16]; var h: int[16];
+    fe_sub(&a[0], p + 16, p); fe_sub(&t[0], q + 16, q); fe_mul(&a[0], &a[0], &t[0]);
+    fe_add(&b[0], p, p + 16); fe_add(&t[0], q, q + 16); fe_mul(&b[0], &b[0], &t[0]);
+    fe_mul(&c[0], p + 48, q + 48); fe_mul(&c[0], &c[0], &GF_D2[0]);
+    fe_mul(&d[0], p + 32, q + 32); fe_add(&d[0], &d[0], &d[0]);
+    fe_sub(&e[0], &b[0], &a[0]); fe_sub(&f[0], &d[0], &c[0]);
+    fe_add(&g[0], &d[0], &c[0]); fe_add(&h[0], &b[0], &a[0]);
+    fe_mul(p, &e[0], &f[0]); fe_mul(p + 16, &h[0], &g[0]);
+    fe_mul(p + 32, &g[0], &f[0]); fe_mul(p + 48, &e[0], &h[0]);
+}
+static fn ge_cswap(p: *int, q: *int, b: int) { for (i in 0..4) { fe_sel(p + 16 * i, q + 16 * i, b); } }
+static fn ge_pack(r: *u8, p: *int) {
+    var tx: int[16]; var ty: int[16]; var zi: int[16];
+    fe_inv(&zi[0], p + 32);
+    fe_mul(&tx[0], p, &zi[0]); fe_mul(&ty[0], p + 16, &zi[0]);
+    fe_pack(r, &ty[0]);
+    r[31] = r[31] ^ (fe_par(&tx[0]) << 7);
+}
+static fn ge_scalarmult(p: *int, q: *int, s: *u8) {
+    for (i in 0..64) { p[i] = 0; }
+    p[16] = 1; p[32] = 1;                                   // neutral element (0, 1, 1, 0)
+    var i = 255;
+    while (i >= 0) {
+        let b = (s[i >> 3] >> (i & 7)) & 1;
+        ge_cswap(p, q, b);
+        ge_add(q, p);
+        ge_add(p, p);
+        ge_cswap(p, q, b);
+        i--;
+    }
+}
+static fn ge_scalarbase(p: *int, s: *u8) {
+    var q: int[64];
+    fe_set(&q[0], &GF_X[0]); fe_set(&q[16], &GF_Y[0]);
+    q[32] = 1;
+    fe_mul(&q[48], &GF_X[0], &GF_Y[0]);
+    ge_scalarmult(p, &q[0], s);
+}
+
+static fn ed_modl(r: *u8, x: *int) {
+    var carry = 0;
+    var i = 63;
+    while (i >= 32) {
+        carry = 0;
+        var j = i - 32;
+        while (j < i - 12) {
+            x[j] += carry - 16 * x[i] * ED_L[j - (i - 32)];
+            carry = (x[j] + 128) >> 8;
+            x[j] -= carry << 8;
+            j++;
+        }
+        x[j] += carry;
+        x[i] = 0;
+        i--;
+    }
+    carry = 0;
+    for (j in 0..32) {
+        x[j] += carry - (x[31] >> 4) * ED_L[j];
+        carry = x[j] >> 8;
+        x[j] &= 255;
+    }
+    for (j in 0..32) { x[j] -= carry * ED_L[j]; }
+    for (k in 0..32) { x[k + 1] += x[k] >> 8; r[k] = x[k] & 255; }
+}
+static fn ed_reduce(r: *u8) {                               // r: 64-byte value -> 32-byte scalar mod L
+    var x: int[64];
+    for (i in 0..64) { x[i] = r[i]; r[i] = 0; }
+    ed_modl(r, &x[0]);
+}
+
+// RFC 8032 key derivation: seed (32) -> public key (32)
+static fn ed25519_pubkey(seed: *u8, pk: *u8) {
+    var d: u8[64];
+    var p: int[64];
+    sha512(seed, 32, &d[0]);
+    d[0] = d[0] & 248; d[31] = d[31] & 127; d[31] = d[31] | 64;
+    ge_scalarbase(&p[0], &d[0]);
+    ge_pack(pk, &p[0]);
+    kwipe(&d[0], 64);
+}
+
+// sig = 64 bytes
+static fn ed25519_sign(seed: *u8, pk: *u8, msg: *u8, n: int, sig: *u8) {
+    var d: u8[64]; var h: u8[64]; var r: u8[64];
+    var x: int[64];
+    var p: int[64];
+    sha512(seed, 32, &d[0]);
+    d[0] = d[0] & 248; d[31] = d[31] & 127; d[31] = d[31] | 64;
+    let buf = kalloc(n + 64);
+    for (i in 0..32) { buf[i] = d[32 + i]; }
+    for (i in 0..n) { buf[32 + i] = msg[i]; }
+    sha512(buf, n + 32, &r[0]);                              // r = H(prefix || M)
+    ed_reduce(&r[0]);
+    ge_scalarbase(&p[0], &r[0]);
+    ge_pack(sig, &p[0]);                                     // R
+    for (i in 0..32) { buf[i] = sig[i]; buf[32 + i] = pk[i]; }
+    for (i in 0..n) { buf[64 + i] = msg[i]; }
+    sha512(buf, n + 64, &h[0]);                              // h = H(R || A || M)
+    ed_reduce(&h[0]);
+    for (i in 0..64) { x[i] = 0; }
+    for (i in 0..32) { x[i] = r[i]; }
+    for (i in 0..32) { for (j in 0..32) { x[i + j] += h[i] * d[j]; } }
+    ed_modl(sig + 32, &x[0]);                                // S = r + h*a mod L
+    kfree_wipe(buf, n + 64);
+    kwipe(&d[0], 64); kwipe(&r[0], 64);
+}
+
+static fn ge_unpackneg(r: *int, p: *u8) -> int {
+    var t: int[16]; var chk: int[16]; var num: int[16]; var den: int[16];
+    var den2: int[16]; var den4: int[16]; var den6: int[16]; var one: int[16]; var zero: int[16];
+    one[0] = 1;
+    fe_set(r + 32, &one[0]);
+    fe_unpack(r + 16, p);
+    fe_sq(&num[0], r + 16); fe_mul(&den[0], &num[0], &GF_D[0]);
+    fe_sub(&num[0], &num[0], r + 32); fe_add(&den[0], r + 32, &den[0]);
+    fe_sq(&den2[0], &den[0]); fe_sq(&den4[0], &den2[0]); fe_mul(&den6[0], &den4[0], &den2[0]);
+    fe_mul(&t[0], &den6[0], &num[0]); fe_mul(&t[0], &t[0], &den[0]);
+    fe_pow2523(&t[0], &t[0]);
+    fe_mul(&t[0], &t[0], &num[0]); fe_mul(&t[0], &t[0], &den[0]); fe_mul(&t[0], &t[0], &den[0]);
+    fe_mul(r, &t[0], &den[0]);
+    fe_sq(&chk[0], r); fe_mul(&chk[0], &chk[0], &den[0]);
+    if (fe_neq(&chk[0], &num[0]) != 0) { fe_mul(r, r, &GF_I[0]); }
+    fe_sq(&chk[0], r); fe_mul(&chk[0], &chk[0], &den[0]);
+    if (fe_neq(&chk[0], &num[0]) != 0) { return -1; }
+    if (fe_par(r) == (p[31] >> 7)) { fe_sub(r, &zero[0], r); }
+    fe_mul(r + 48, r, r + 16);
+    return 0;
+}
+
+// Returns 1 if the signature is valid. Rejects S >= L (non-canonical / malleable signatures).
+static fn ed25519_verify(pk: *u8, msg: *u8, n: int, sig: *u8) -> int {
+    var h: u8[64]; var t: u8[32];
+    var p: int[64]; var q: int[64];
+    // S < L check (little-endian compare from the top byte)
+    var lt = 0; var decided = 0;
+    var i = 31;
+    while (i >= 0) {
+        if (decided == 0) {
+            if (sig[32 + i] < ED_L[i]) { lt = 1; decided = 1; }
+            else if (sig[32 + i] > ED_L[i]) { decided = 1; }
+        }
+        i--;
+    }
+    if (lt == 0) { return 0; }
+    if (ge_unpackneg(&q[0], pk) != 0) { return 0; }
+    let buf = kalloc(n + 64);
+    for (k in 0..32) { buf[k] = sig[k]; buf[32 + k] = pk[k]; }
+    for (k in 0..n) { buf[64 + k] = msg[k]; }
+    sha512(buf, n + 64, &h[0]);
+    kfree(buf as int);
+    ed_reduce(&h[0]);
+    ge_scalarmult(&p[0], &q[0], &h[0]);
+    ge_scalarbase(&q[0], sig + 32);
+    ge_add(&p[0], &q[0]);
+    ge_pack(&t[0], &p[0]);
+    return kct_eq(sig, &t[0], 32);
+}

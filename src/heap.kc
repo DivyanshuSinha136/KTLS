@@ -1,0 +1,88 @@
+// heap.kc -- KTLS's private allocator (Linux: mmap syscall; Windows: VirtualAlloc; macOS: mmap from libSystem) (so the library needs no compiler runtime and exports nothing but kt_*).
+// Power-of-two size classes with free lists over mmap'd arenas; blocks > 64 KiB get their own mapping.
+// alloc() returns ZEROED memory. Not thread-safe (documented in ktls.h). Out of memory aborts the
+// process with SIGABRT rather than returning NULL into code that would dereference it.
+// 16-byte header before every block holds the block size.
+
+#ifdef __WINDOWS__
+extern fn VirtualAlloc(addr: *u8, size: int, kind: int, prot: int) -> *u8 from "kernel32.dll";
+extern fn VirtualFree(addr: *u8, size: int, kind: int) -> int from "kernel32.dll";
+extern fn GetCurrentProcess() -> int from "kernel32.dll";
+extern fn TerminateProcess(h: int, code: int) -> int from "kernel32.dll";
+#endif
+
+#ifdef __MACOS__
+// libSystem (every Mac process has it; ktls.dylib depends on /usr/lib/libSystem.B.dylib and nothing else)
+extern fn mmap(addr: int, len: int, prot: int, flags: int, fd: int, off: int) -> int;
+extern fn munmap(addr: int, len: int) -> int;
+extern fn abort();
+#endif
+
+static var h_free: int[12];       // class k = blocks of (32 << k) bytes including the header
+static var h_cur: int;
+static var h_end: int;
+
+#ifdef __WINDOWS__
+static fn h_die() { TerminateProcess(GetCurrentProcess(), 3); }                      // like abort(): exit code 3
+static fn h_map(n: int) -> int {
+    let r = VirtualAlloc(null, n, 0x3000, 4) as int;                                // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE (zeroed)
+    if (r == 0) { h_die(); }
+    return r;
+}
+static fn h_unmap(p: int, n: int) { VirtualFree(p as *u8, 0, 0x8000); }              // MEM_RELEASE
+#else
+#ifdef __MACOS__
+static fn h_die() { abort(); }
+static fn h_map(n: int) -> int {
+    let r = mmap(0, n, 3, 0x1002, -1, 0);                                           // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON (zeroed)
+    if (r == -1 || r == 0) { h_die(); }                                             // MAP_FAILED is (void *)-1
+    return r;
+}
+static fn h_unmap(p: int, n: int) { munmap(p, n); }
+#else
+static fn h_die() { let pid = syscall(39); syscall(62, pid, 6); syscall(231, 70); }   // kill(getpid(), SIGABRT)
+static fn h_map(n: int) -> int {
+    let r = syscall(9, 0, n, 3, 0x22, -1, 0);                  // mmap(NULL, n, RW, PRIVATE|ANON)
+    if (r < 0 && r > -4096) { h_die(); }
+    return r;
+}
+static fn h_unmap(p: int, n: int) { syscall(11, p, n); }       // munmap
+#endif
+#endif
+static fn alloc(n: int) -> *u8 {
+    if (n < 0 || n > 0x40000000) { h_die(); }
+    let need = n + 16;
+    if (need > 65536) {
+        let total = (need + 4095) & ~4095;
+        let b = h_map(total) as *int;
+        b[0] = total;
+        return (b as *u8) + 16;
+    }
+    var sz = 32; var k = 0;
+    while (sz < need) { sz = sz << 1; k++; }
+    var blk = h_free[k];
+    if (blk != 0) {
+        let user = (blk as *u8) + 16;
+        h_free[k] = (user as *int)[0];
+        for (i in 0..sz - 16) { user[i] = 0; }
+        return user;
+    }
+    if (h_cur + sz > h_end) {
+        let arena = 1048576;
+        h_cur = h_map(arena); h_end = h_cur + arena;
+    }
+    blk = h_cur; h_cur += sz;
+    (blk as *int)[0] = sz;
+    return (blk as *u8) + 16;
+}
+static fn kfree(p: int) {
+    if (p == 0) { return; }
+    let user = p as *u8;
+    let hdr = (user - 16) as *int;
+    let sz = hdr[0];
+    if (sz > 65536) { h_unmap(hdr as int, sz); return; }
+    var k = 0; var s = 32;
+    while (s < sz) { s = s << 1; k++; }
+    (user as *int)[0] = h_free[k];
+    h_free[k] = hdr as int;
+}

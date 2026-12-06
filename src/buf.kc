@@ -1,0 +1,47 @@
+// buf.kc -- growable byte buffer + bounds-checked reader used by the TLS message code.
+import "util.kc";
+
+struct Buf { p: *u8, len: int, cap: int }
+
+static fn buf_new() -> *Buf { return alloc(sizeof(Buf)) as *Buf; }
+static fn buf_reserve(b: *Buf, extra: int) {
+    if (b->len + extra <= b->cap) { return; }
+    var nc = b->cap * 2;
+    if (nc < b->len + extra + 256) { nc = b->len + extra + 256; }
+    let np = kalloc(nc);
+    if (b->p != null) { kmemcpy(np, b->p, b->len); kfree_wipe(b->p, b->cap); }
+    b->p = np; b->cap = nc;
+}
+static fn buf_put(b: *Buf, d: *u8, n: int) { buf_reserve(b, n); kmemcpy(b->p + b->len, d, n); b->len += n; }
+static fn b_u8(b: *Buf, v: int) { buf_reserve(b, 1); b->p[b->len] = v & 255; b->len++; }
+static fn b_u16(b: *Buf, v: int) { b_u8(b, v >> 8); b_u8(b, v); }
+static fn b_u24(b: *Buf, v: int) { b_u8(b, v >> 16); b_u8(b, v >> 8); b_u8(b, v); }
+// length-prefixed vectors: begin returns the position of the length field, end patches it
+static fn b_begin16(b: *Buf) -> int { let p = b->len; b_u16(b, 0); return p; }
+static fn b_end16(b: *Buf, p: int) { st16be(b->p + p, b->len - p - 2); }
+static fn b_begin24(b: *Buf) -> int { let p = b->len; b_u24(b, 0); return p; }
+static fn b_end24(b: *Buf, p: int) { st24be(b->p + p, b->len - p - 3); }
+static fn b_begin8(b: *Buf) -> int { let p = b->len; b_u8(b, 0); return p; }
+static fn b_end8(b: *Buf, p: int) { b->p[p] = b->len - p - 1; }
+static fn buf_consume(b: *Buf, n: int) { kmemcpy(b->p, b->p + n, b->len - n); b->len -= n; }
+static fn buf_clear(b: *Buf) { if (b->p != null) { kwipe(b->p, b->len); } b->len = 0; }
+static fn buf_free(b: *Buf) { if (b == null) { return; } if (b->p != null) { kfree_wipe(b->p, b->cap); } kfree(b as int); }
+
+struct Rd { p: *u8, pos: int, end: int, bad: int }
+static fn rd_init(r: *Rd, p: *u8, n: int) { r->p = p; r->pos = 0; r->end = n; r->bad = 0; }
+static fn rd_left(r: *Rd) -> int { return r->end - r->pos; }
+static fn rd_u8(r: *Rd) -> int {
+    if (r->pos + 1 > r->end) { r->bad = 1; return 0; }
+    let v: int = r->p[r->pos]; r->pos++; return v;
+}
+static fn rd_u16(r: *Rd) -> int { let a = rd_u8(r); let b = rd_u8(r); return (a << 8) | b; }
+static fn rd_u24(r: *Rd) -> int { let a = rd_u8(r); let b = rd_u8(r); let c = rd_u8(r); return (a << 16) | (b << 8) | c; }
+static fn rd_bytes(r: *Rd, n: int) -> *u8 {
+    if (n < 0 || r->pos + n > r->end) { r->bad = 1; return null; }
+    let q = r->p + r->pos; r->pos += n; return q;
+}
+static fn rd_sub(r: *Rd, n: int, s: *Rd) {
+    let q = rd_bytes(r, n);
+    if (q == null) { s->p = r->p; s->pos = 0; s->end = 0; s->bad = 1; return; }
+    rd_init(s, q, n);
+}

@@ -1,0 +1,279 @@
+// pkverify.kc -- public-key signature VERIFICATION: RSA (PKCS#1 v1.5, PSS) and ECDSA (P-256, P-384).
+// Verification only ever touches public data, so the non-constant-time bignum code is acceptable here.
+import "util.kc";
+import "consts.kc";
+import "der.kc";
+import "sha2.kc";
+import "bn.kc";
+
+// ============================================================ RSA
+// key = DER RSAPublicKey. Computes s^e mod n into em (n bytes). Returns n's byte length or 0.
+static fn rsa_public_op(key: *u8, klen: int, sig: *u8, slen: int, em: *u8) -> int {
+    var h: int[3]; var a: int[3]; var b: int[3];
+    if (der_at(key, 0, klen, &h[0]) == 0 || h[0] != 0x30 || h[2] != klen) { return 0; }
+    if (der_at(key, h[1], h[2], &a[0]) == 0 || a[0] != 2) { return 0; }
+    if (der_at(key, a[2], h[2], &b[0]) == 0 || b[0] != 2 || b[2] != h[2]) { return 0; }
+    var ns = a[1]; var es = b[1];
+    if (a[2] - ns < 1 || b[2] - es < 1 || (key[ns] & 0x80) != 0 || (key[es] & 0x80) != 0) { return 0; }   // positive INTEGERs
+    if (key[ns] == 0) { ns++; }
+    if (key[es] == 0) { es++; }
+    let nlen = a[2] - ns; let elen = b[2] - es;
+    if (nlen < 256 || nlen > 1024 || elen > 4 || elen < 1) { return 0; }       // 2048..8192-bit moduli, e < 2^32
+    if ((key[ns] & 0x80) == 0 || (key[a[2] - 1] & 1) == 0) { return 0; }       // full-length, odd modulus
+    if ((key[b[2] - 1] & 1) == 0 || (elen == 1 && key[es] < 3)) { return 0; }  // odd e >= 3
+    if (slen != nlen) { return 0; }
+    let mc = mont_new(key + ns, nlen);
+    let n = mc->n;
+    var s: int[BN_MAXLIMBS]; var x: int[BN_MAXLIMBS];
+    bn_from_bytes(&s[0], n, sig, slen);
+    if (bn_cmp(&s[0], mc->m, n) >= 0) { mont_free(mc); return 0; }
+    mont_to(&x[0], &s[0], mc);
+    mont_exp(&x[0], &x[0], key + es, elen, mc);
+    mont_from(&x[0], &x[0], mc);
+    bn_to_bytes(&x[0], n, em, nlen);
+    mont_free(mc);
+    return nlen;
+}
+
+static var DI_SHA256: u8[19] = [0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20];
+static var DI_SHA384: u8[19] = [0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30];
+static var DI_SHA512: u8[19] = [0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40];
+
+// RSASSA-PKCS1-v1_5: rebuild the full expected encoding and compare it whole (no lenient parsing).
+static fn pk_rsa_pkcs1_verify(key: *u8, klen: int, hash: int, msg: *u8, mlen: int, sig: *u8, slen: int) -> int {
+    if (hash < 0 || hash > 2) { return 0; }
+    var em: u8[1024];
+    let k = rsa_public_op(key, klen, sig, slen, &em[0]);
+    if (k == 0) { return 0; }
+    let hl = hash_len(hash);
+    let tl = 19 + hl;
+    if (k < tl + 11) { return 0; }
+    var h: u8[64];
+    hash_oneshot(hash, msg, mlen, &h[0]);
+    var ex: u8[1024];
+    ex[0] = 0; ex[1] = 1;
+    for (i in 2..k - tl - 1) { ex[i] = 0xff; }
+    ex[k - tl - 1] = 0;
+    let di = hash == 0 ? &DI_SHA256[0] : (hash == 1 ? &DI_SHA384[0] : &DI_SHA512[0]);
+    for (i in 0..19) { ex[k - tl + i] = di[i]; }
+    for (i in 0..hl) { ex[k - hl + i] = h[i]; }
+    return kct_eq(&em[0], &ex[0], k);
+}
+
+static fn mgf1(alg: int, seed: *u8, slen: int, out: *u8, olen: int) {
+    let hl = hash_len(alg);
+    let buf = kalloc(slen + 4);
+    kmemcpy(buf, seed, slen);
+    var d: u8[64];
+    var pos = 0; var ctr = 0;
+    while (pos < olen) {
+        st32be(buf + slen, ctr);
+        hash_oneshot(alg, buf, slen + 4, &d[0]);
+        let n = olen - pos < hl ? olen - pos : hl;
+        for (i in 0..n) { out[pos + i] = d[i]; }
+        pos += n; ctr++;
+    }
+    kfree(buf as int);
+}
+
+// RSASSA-PSS with MGF1 over the same hash and salt length = hash length (the TLS 1.3 profile).
+static fn pk_rsa_pss_verify(key: *u8, klen: int, hash: int, msg: *u8, mlen: int, sig: *u8, slen: int) -> int {
+    if (hash < 0 || hash > 2) { return 0; }
+    var emfull: u8[1024];
+    let k = rsa_public_op(key, klen, sig, slen, &emfull[0]);
+    if (k == 0) { return 0; }
+    // modBits from the modulus (recomputed from the first non-zero byte of the key's n)
+    var h: int[3]; var a: int[3];
+    der_at(key, 0, klen, &h[0]); der_at(key, h[1], h[2], &a[0]);
+    var ns = a[1]; if (key[ns] == 0) { ns++; }
+    var top = 7; while (top > 0 && ((key[ns] >> top) & 1) == 0) { top--; }
+    let modbits = (k - 1) * 8 + top + 1;
+    let embits = modbits - 1;
+    let emlen = (embits + 7) / 8;
+    let em = &emfull[0] + (k - emlen);
+    if (emlen < k && emfull[0] != 0) { return 0; }
+    let hl = hash_len(hash);
+    if (emlen < 2 * hl + 2 || em[emlen - 1] != 0xbc) { return 0; }
+    let dblen = emlen - hl - 1;
+    let topmask = 0xff >> (8 * emlen - embits);
+    if ((em[0] & ~topmask & 0xff) != 0) { return 0; }
+    var db: u8[1024]; var mask: u8[1024];
+    mgf1(hash, em + dblen, hl, &mask[0], dblen);
+    for (i in 0..dblen) { db[i] = em[i] ^ mask[i]; }
+    db[0] = db[0] & topmask;
+    let zeros = dblen - hl - 1;
+    for (i in 0..zeros) { if (db[i] != 0) { return 0; } }
+    if (db[zeros] != 1) { return 0; }
+    var mh: u8[64];
+    hash_oneshot(hash, msg, mlen, &mh[0]);
+    var mp: u8[200];
+    for (i in 0..8) { mp[i] = 0; }
+    for (i in 0..hl) { mp[8 + i] = mh[i]; }
+    for (i in 0..hl) { mp[8 + hl + i] = db[dblen - hl + i]; }
+    var hh: u8[64];
+    hash_oneshot(hash, &mp[0], 8 + 2 * hl, &hh[0]);
+    return kct_eq(&hh[0], em + dblen, hl);
+}
+
+// ============================================================ ECDSA (NIST P-256 / P-384)
+const ECN = 12;                               // limbs of the largest supported field (384 bit)
+
+static fn ec_inf(p: *int, n: int) -> int { return bn_is_zero(p + 2 * n, n); }
+static fn ec_copy(r: *int, p: *int, n: int) { for (i in 0..3 * n) { r[i] = p[i]; } }
+
+// Jacobian doubling for a = -3 (dbl-2001-b); all values in the Montgomery domain
+static fn ec_dbl(r: *int, p: *int, c: *Mont) {
+    let n = c->n;
+    if (ec_inf(p, n) != 0 || bn_is_zero(p + n, n) != 0) { for (i in 0..3 * n) { r[i] = 0; } return; }
+    var delta: int[ECN]; var gamma: int[ECN]; var beta: int[ECN]; var alpha: int[ECN];
+    var t1: int[ECN]; var t2: int[ECN]; var x3: int[ECN]; var y3: int[ECN]; var z3: int[ECN];
+    let x = p; let y = p + n; let z = p + 2 * n;
+    mont_mul(&delta[0], z, z, c);
+    mont_mul(&gamma[0], y, y, c);
+    mont_mul(&beta[0], x, &gamma[0], c);
+    fp_sub(&t1[0], x, &delta[0], c); fp_add(&t2[0], x, &delta[0], c);
+    mont_mul(&alpha[0], &t1[0], &t2[0], c);
+    fp_add(&t1[0], &alpha[0], &alpha[0], c); fp_add(&alpha[0], &t1[0], &alpha[0], c);       // *3
+    mont_mul(&x3[0], &alpha[0], &alpha[0], c);
+    fp_add(&t1[0], &beta[0], &beta[0], c); fp_add(&t1[0], &t1[0], &t1[0], c); fp_add(&t2[0], &t1[0], &t1[0], c);  // t1 = 4beta, t2 = 8beta
+    fp_sub(&x3[0], &x3[0], &t2[0], c);
+    fp_add(&t2[0], y, z, c); mont_mul(&z3[0], &t2[0], &t2[0], c);
+    fp_sub(&z3[0], &z3[0], &gamma[0], c); fp_sub(&z3[0], &z3[0], &delta[0], c);
+    fp_sub(&t1[0], &t1[0], &x3[0], c);
+    mont_mul(&y3[0], &alpha[0], &t1[0], c);
+    mont_mul(&t2[0], &gamma[0], &gamma[0], c);
+    fp_add(&t2[0], &t2[0], &t2[0], c); fp_add(&t2[0], &t2[0], &t2[0], c); fp_add(&t2[0], &t2[0], &t2[0], c);   // 8 gamma^2
+    fp_sub(&y3[0], &y3[0], &t2[0], c);
+    for (i in 0..n) { r[i] = x3[i]; r[n + i] = y3[i]; r[2 * n + i] = z3[i]; }
+}
+
+// general Jacobian addition (add-2007-bl) with the special cases handled
+static fn ec_add(r: *int, p: *int, q: *int, c: *Mont) {
+    let n = c->n;
+    if (ec_inf(p, n) != 0) { ec_copy(r, q, n); return; }
+    if (ec_inf(q, n) != 0) { ec_copy(r, p, n); return; }
+    var z1z1: int[ECN]; var z2z2: int[ECN]; var u1: int[ECN]; var u2: int[ECN]; var s1: int[ECN]; var s2: int[ECN];
+    var hh: int[ECN]; var ii: int[ECN]; var jj: int[ECN]; var rr: int[ECN]; var vv: int[ECN];
+    var t: int[ECN]; var x3: int[ECN]; var y3: int[ECN]; var z3: int[ECN];
+    mont_mul(&z1z1[0], p + 2 * n, p + 2 * n, c);
+    mont_mul(&z2z2[0], q + 2 * n, q + 2 * n, c);
+    mont_mul(&u1[0], p, &z2z2[0], c);
+    mont_mul(&u2[0], q, &z1z1[0], c);
+    mont_mul(&t[0], q + 2 * n, &z2z2[0], c); mont_mul(&s1[0], p + n, &t[0], c);
+    mont_mul(&t[0], p + 2 * n, &z1z1[0], c); mont_mul(&s2[0], q + n, &t[0], c);
+    fp_sub(&hh[0], &u2[0], &u1[0], c);
+    fp_sub(&rr[0], &s2[0], &s1[0], c);
+    if (bn_is_zero(&hh[0], n) != 0) {
+        if (bn_is_zero(&rr[0], n) != 0) { ec_dbl(r, p, c); } else { for (i in 0..3 * n) { r[i] = 0; } }
+        return;
+    }
+    fp_add(&t[0], &hh[0], &hh[0], c); mont_mul(&ii[0], &t[0], &t[0], c);
+    mont_mul(&jj[0], &hh[0], &ii[0], c);
+    fp_add(&rr[0], &rr[0], &rr[0], c);
+    mont_mul(&vv[0], &u1[0], &ii[0], c);
+    mont_mul(&x3[0], &rr[0], &rr[0], c);
+    fp_sub(&x3[0], &x3[0], &jj[0], c);
+    fp_add(&t[0], &vv[0], &vv[0], c); fp_sub(&x3[0], &x3[0], &t[0], c);
+    fp_sub(&t[0], &vv[0], &x3[0], c); mont_mul(&y3[0], &rr[0], &t[0], c);
+    mont_mul(&t[0], &s1[0], &jj[0], c); fp_add(&t[0], &t[0], &t[0], c); fp_sub(&y3[0], &y3[0], &t[0], c);
+    fp_add(&t[0], p + 2 * n, q + 2 * n, c); mont_mul(&z3[0], &t[0], &t[0], c);
+    fp_sub(&z3[0], &z3[0], &z1z1[0], c); fp_sub(&z3[0], &z3[0], &z2z2[0], c);
+    mont_mul(&z3[0], &z3[0], &hh[0], c);
+    for (i in 0..n) { r[i] = x3[i]; r[n + i] = y3[i]; r[2 * n + i] = z3[i]; }
+}
+
+// strict DER INTEGER -> limbs (positive, minimal). Returns 1 if 0 < v < n.
+static fn der_scalar(b: *u8, pos: int, end: int, h: *int, out: *int, nl: int, size: int, nmod: *int) -> int {
+    if (der_at(b, pos, end, h) == 0 || h[0] != 2) { return 0; }
+    var s = h[1]; let e = h[2];
+    if (e - s < 1 || (b[s] & 0x80) != 0) { return 0; }
+    if (e - s > 1 && b[s] == 0 && (b[s + 1] & 0x80) == 0) { return 0; }     // non-minimal
+    if (b[s] == 0 && e - s > 1) { s++; }
+    if (e - s > size) { return 0; }
+    bn_from_bytes(out, nl, b + s, e - s);
+    if (bn_is_zero(out, nl) != 0 || bn_cmp(out, nmod, nl) >= 0) { return 0; }
+    return 1;
+}
+
+static fn pk_ecdsa_verify(ktype: int, key: *u8, klen: int, hash: int, msg: *u8, mlen: int, sig: *u8, slen: int) -> int {
+    if (hash < 0 || hash > 2 || (ktype != 3 && ktype != 4)) { return 0; }
+    let size = ktype == 3 ? 32 : 48;
+    let P = ktype == 3 ? &P256_P[0] : &P384_P[0];
+    let Nn = ktype == 3 ? &P256_N[0] : &P384_N[0];
+    let B = ktype == 3 ? &P256_B[0] : &P384_B[0];
+    let GX = ktype == 3 ? &P256_GX[0] : &P384_GX[0];
+    let GY = ktype == 3 ? &P256_GY[0] : &P384_GY[0];
+    if (klen != 1 + 2 * size || key[0] != 4) { return 0; }
+    let cp = mont_new(P, size);
+    let cn = mont_new(Nn, size);
+    let n = cp->n;
+    var ok = 0;
+    var h: int[3]; var g: int[3];
+    var r: int[ECN]; var s: int[ECN]; var e: int[ECN]; var w: int[ECN]; var u1: int[ECN]; var u2: int[ECN];
+    var t1: int[ECN]; var t2: int[ECN]; var t3: int[ECN];
+    var Gp: int[3 * ECN]; var Qp: int[3 * ECN]; var GQ: int[3 * ECN]; var R: int[3 * ECN];
+    var nm2: u8[48]; var pm2: u8[48];
+    var tab: int[4];
+    // ---- signature: SEQUENCE { r, s }
+    if (der_at(sig, 0, slen, &h[0]) == 0 || h[0] != 0x30 || h[2] != slen) { mont_free(cp); mont_free(cn); return 0; }
+    var pos = h[1];
+    if (der_scalar(sig, pos, h[2], &g[0], &r[0], n, size, cn->m) == 0) { mont_free(cp); mont_free(cn); return 0; }
+    pos = g[2];
+    if (der_scalar(sig, pos, h[2], &g[0], &s[0], n, size, cn->m) == 0 || g[2] != h[2]) { mont_free(cp); mont_free(cn); return 0; }
+    // ---- public key: on curve, coordinates < p
+    var qx: int[ECN]; var qy: int[ECN];
+    bn_from_bytes(&qx[0], n, key + 1, size); bn_from_bytes(&qy[0], n, key + 1 + size, size);
+    if (bn_cmp(&qx[0], cp->m, n) >= 0 || bn_cmp(&qy[0], cp->m, n) >= 0) { mont_free(cp); mont_free(cn); return 0; }
+    mont_to(&Qp[0], &qx[0], cp); mont_to(&Qp[n], &qy[0], cp);
+    for (i in 0..n) { Qp[2 * n + i] = cp->one[i]; }
+    var bm: int[ECN];
+    bn_from_bytes(&t1[0], n, B, size); mont_to(&bm[0], &t1[0], cp);
+    mont_mul(&t1[0], &Qp[n], &Qp[n], cp);                                   // y^2
+    mont_mul(&t2[0], &Qp[0], &Qp[0], cp); mont_mul(&t2[0], &t2[0], &Qp[0], cp);   // x^3
+    fp_sub(&t2[0], &t2[0], &Qp[0], cp); fp_sub(&t2[0], &t2[0], &Qp[0], cp); fp_sub(&t2[0], &t2[0], &Qp[0], cp);  // - 3x
+    fp_add(&t2[0], &t2[0], &bm[0], cp);
+    if (bn_cmp(&t1[0], &t2[0], n) != 0) { mont_free(cp); mont_free(cn); return 0; }
+    // ---- e = leftmost bits of the digest, reduced mod n
+    var dg: u8[64];
+    hash_oneshot(hash, msg, mlen, &dg[0]);
+    let dl = hash_len(hash) < size ? hash_len(hash) : size;
+    bn_from_bytes(&e[0], n, &dg[0], dl);
+    if (bn_cmp(&e[0], cn->m, n) >= 0) { bn_sub(&e[0], cn->m, n); }
+    // ---- w = s^-1 mod n (Fermat), u1 = e*w, u2 = r*w
+    for (i in 0..size) { nm2[i] = Nn[i]; pm2[i] = P[i]; }
+    nm2[size - 1] = nm2[size - 1] - 2; pm2[size - 1] = pm2[size - 1] - 2;
+    mont_to(&t1[0], &s[0], cn);
+    mont_exp(&w[0], &t1[0], &nm2[0], size, cn);
+    mont_to(&t2[0], &e[0], cn); mont_mul(&u1[0], &t2[0], &w[0], cn); mont_from(&u1[0], &u1[0], cn);
+    mont_to(&t2[0], &r[0], cn); mont_mul(&u2[0], &t2[0], &w[0], cn); mont_from(&u2[0], &u2[0], cn);
+    // ---- R = u1*G + u2*Q  (Shamir's trick)
+    bn_from_bytes(&t1[0], n, GX, size); mont_to(&Gp[0], &t1[0], cp);
+    bn_from_bytes(&t1[0], n, GY, size); mont_to(&Gp[n], &t1[0], cp);
+    for (i in 0..n) { Gp[2 * n + i] = cp->one[i]; }
+    ec_add(&GQ[0], &Gp[0], &Qp[0], cp);
+    for (i in 0..3 * n) { R[i] = 0; }
+    var bits = bn_bits(&u1[0], n);
+    let b2 = bn_bits(&u2[0], n);
+    if (b2 > bits) { bits = b2; }
+    var i = bits - 1;
+    while (i >= 0) {
+        ec_dbl(&R[0], &R[0], cp);
+        let x1 = (u1[i / 32] >>> (i % 32)) & 1;
+        let x2 = (u2[i / 32] >>> (i % 32)) & 1;
+        if (x1 != 0 && x2 != 0) { ec_add(&R[0], &R[0], &GQ[0], cp); }
+        else if (x1 != 0) { ec_add(&R[0], &R[0], &Gp[0], cp); }
+        else if (x2 != 0) { ec_add(&R[0], &R[0], &Qp[0], cp); }
+        i--;
+    }
+    if (ec_inf(&R[0], n) == 0) {
+        // affine x = X / Z^2
+        mont_exp(&t1[0], &R[2 * n], &pm2[0], size, cp);                    // Z^-1
+        mont_mul(&t2[0], &t1[0], &t1[0], cp);                               // Z^-2
+        mont_mul(&t3[0], &R[0], &t2[0], cp);
+        mont_from(&t3[0], &t3[0], cp);
+        if (bn_cmp(&t3[0], cn->m, n) >= 0) { bn_sub(&t3[0], cn->m, n); }   // x mod n (p < 2n)
+        if (bn_cmp(&t3[0], &r[0], n) == 0) { ok = 1; }
+    }
+    mont_free(cp); mont_free(cn);
+    return ok;
+}

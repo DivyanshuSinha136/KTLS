@@ -1,0 +1,62 @@
+// hmac.kc -- HMAC (RFC 2104) and HKDF (RFC 5869) over the generic hash facade.
+import "sha2.kc";
+
+// out must hold hash_len(alg) bytes.
+static fn hmac(alg: int, key: *u8, klen: int, msg: *u8, mlen: int, out: *u8) {
+    let bs = hash_block(alg);
+    let hl = hash_len(alg);
+    var k0: u8[128];
+    if (klen > bs) { hash_oneshot(alg, key, klen, &k0[0]); }
+    else { for (i in 0..klen) { k0[i] = key[i]; } }
+    let inner = kalloc(bs + mlen);
+    for (i in 0..bs) { inner[i] = k0[i] ^ 0x36; }
+    for (i in 0..mlen) { inner[bs + i] = msg[i]; }
+    var ih: u8[64];
+    hash_oneshot(alg, inner, bs + mlen, &ih[0]);
+    kfree_wipe(inner, bs + mlen);
+    var outer: u8[192];
+    for (i in 0..bs) { outer[i] = k0[i] ^ 0x5c; }
+    for (i in 0..hl) { outer[bs + i] = ih[i]; }
+    hash_oneshot(alg, &outer[0], bs + hl, out);
+    kwipe(&k0[0], 128); kwipe(&outer[0], 192);
+}
+
+static fn hkdf_extract(alg: int, salt: *u8, slen: int, ikm: *u8, ilen: int, prk: *u8) {
+    var zero: u8[64];
+    if (slen == 0) { hmac(alg, &zero[0], hash_len(alg), ikm, ilen, prk); }
+    else { hmac(alg, salt, slen, ikm, ilen, prk); }
+}
+
+// okm length <= 255 * hash_len
+static fn hkdf_expand(alg: int, prk: *u8, info: *u8, ilen: int, okm: *u8, olen: int) {
+    let hl = hash_len(alg);
+    var t: u8[64];
+    var tlen = 0;
+    var pos = 0;
+    var ctr = 1;
+    let buf = kalloc(hl + ilen + 1);
+    while (pos < olen) {
+        for (i in 0..tlen) { buf[i] = t[i]; }
+        for (i in 0..ilen) { buf[tlen + i] = info[i]; }
+        buf[tlen + ilen] = ctr;
+        hmac(alg, prk, hl, buf, tlen + ilen + 1, &t[0]);
+        tlen = hl;
+        let n = olen - pos < hl ? olen - pos : hl;
+        for (i in 0..n) { okm[pos + i] = t[i]; }
+        pos += n; ctr++;
+    }
+    kfree_wipe(buf, hl + ilen + 1);
+    kwipe(&t[0], 64);
+}
+
+// TLS 1.3 HKDF-Expand-Label (RFC 8446 sec. 7.1)
+static fn hkdf_expand_label(alg: int, secret: *u8, label: *u8, llen: int, ctx: *u8, clen: int, out: *u8, olen: int) {
+    var info: u8[160];
+    st16be(&info[0], olen);
+    info[2] = 6 + llen;
+    info[3] = 't'; info[4] = 'l'; info[5] = 's'; info[6] = '1'; info[7] = '3'; info[8] = ' ';
+    for (i in 0..llen) { info[9 + i] = label[i]; }
+    info[9 + llen] = clen;
+    for (i in 0..clen) { info[10 + llen + i] = ctx[i]; }
+    hkdf_expand(alg, secret, &info[0], 10 + llen + clen, out, olen);
+}

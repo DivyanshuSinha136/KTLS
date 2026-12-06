@@ -1,0 +1,107 @@
+// ktls.kc -- the exported C ABI of libktls.so. Everything else in src/ is `static` and not exported.
+// All integer arguments/results are 64-bit (`long` in C); see include/ktls.h.
+import "tls.kc";
+
+fn kt_version() -> *u8 { return "KTLS 1.2.0 (TLS 1.3)"; }
+
+// ---------------------------------------------------------------- primitives
+fn kt_random(buf: *u8, n: int) -> int { return os_random(buf, n); }
+fn kt_sha256(d: *u8, n: int, out: *u8) { sha256(d, n, out); }
+fn kt_sha384(d: *u8, n: int, out: *u8) { sha384(d, n, out); }
+fn kt_sha512(d: *u8, n: int, out: *u8) { sha512(d, n, out); }
+// alg: 0 = SHA-256, 1 = SHA-384, 2 = SHA-512. out holds 32/48/64 bytes.
+fn kt_hmac(alg: int, key: *u8, klen: int, msg: *u8, mlen: int, out: *u8) -> int {
+    if (alg < 0 || alg > 2) { return -1; }
+    hmac(alg, key, klen, msg, mlen, out); return 0;
+}
+fn kt_hkdf(alg: int, salt: *u8, slen: int, ikm: *u8, ilen: int, info: *u8, infolen: int, okm: *u8, olen: int) -> int {
+    if (alg < 0 || alg > 2 || olen < 0 || olen > 255 * hash_len(alg)) { return -1; }
+    var prk: u8[64];
+    hkdf_extract(alg, salt, slen, ikm, ilen, &prk[0]);
+    hkdf_expand(alg, &prk[0], info, infolen, okm, olen);
+    kwipe(&prk[0], 64);
+    return 0;
+}
+// AEAD with a 12-byte nonce. out = ciphertext||16-byte tag (len+16 bytes). key 32 bytes (ChaCha20) / 16 or 32 (AES-GCM).
+fn kt_chacha20poly1305_seal(key: *u8, nonce: *u8, aad: *u8, aadlen: int, pt: *u8, ptlen: int, out: *u8) { chachapoly_seal(key, nonce, aad, aadlen, pt, ptlen, out); }
+fn kt_chacha20poly1305_open(key: *u8, nonce: *u8, aad: *u8, aadlen: int, ct: *u8, ctlen: int, out: *u8) -> int { return chachapoly_open(key, nonce, aad, aadlen, ct, ctlen, out); }
+fn kt_aesgcm_seal(key: *u8, klen: int, nonce: *u8, aad: *u8, aadlen: int, pt: *u8, ptlen: int, out: *u8) -> int {
+    if (klen != 16 && klen != 32) { return -1; }
+    aesgcm_seal(key, klen, nonce, aad, aadlen, pt, ptlen, out); return 0;
+}
+fn kt_aesgcm_open(key: *u8, klen: int, nonce: *u8, aad: *u8, aadlen: int, ct: *u8, ctlen: int, out: *u8) -> int {
+    if (klen != 16 && klen != 32) { return 0; }
+    return aesgcm_open(key, klen, nonce, aad, aadlen, ct, ctlen, out);
+}
+// NOTE (macOS): kcs writes a dylib's export trie as flat edges in definition order, and dyld takes the first edge that matches a prefix of
+// the name it looks up. kt_x25519 is a prefix of kt_x25519_base, so the LONGER name must be defined first or dlsym("kt_x25519_base") fails.
+// (tests/mac_misc.c resolves all 44 exports through a dyld-equivalent trie walk and would catch a regression.)
+fn kt_x25519_base(out: *u8, scalar: *u8) { x25519_base(out, scalar); }
+fn kt_x25519(out: *u8, scalar: *u8, point: *u8) { x25519(out, scalar, point); }
+fn kt_ed25519_pubkey(seed: *u8, pk: *u8) { ed25519_pubkey(seed, pk); }
+fn kt_ed25519_sign(seed: *u8, pk: *u8, msg: *u8, n: int, sig: *u8) { ed25519_sign(seed, pk, msg, n, sig); }
+fn kt_ed25519_verify(pk: *u8, msg: *u8, n: int, sig: *u8) -> int { return ed25519_verify(pk, msg, n, sig); }
+
+// ---------------------------------------------------------------- context (shared configuration)
+fn kt_ctx_new() -> *Ctx { return ctx_new(); }
+fn kt_ctx_free(c: *Ctx) { ctx_free(c); }
+fn kt_ctx_add_trust_der(c: *Ctx, der: *u8, n: int) -> int { return ctx_add_trust(c, der, n); }
+// returns the number of certificates added
+fn kt_ctx_add_trust_pem(c: *Ctx, pem: *u8, n: int) -> int { return ctx_pem(c, pem, n, 1); }
+// our own identity: certificate chain (leaf first, PEM) + Ed25519 private seed (32 bytes). Returns number of certs or <=0.
+fn kt_ctx_set_identity(c: *Ctx, chain_pem: *u8, n: int, ed25519_seed: *u8) -> int {
+    let cnt = ctx_pem(c, chain_pem, n, 0);
+    if (cnt <= 0) { return cnt; }
+    kmemcpy(c->seed, ed25519_seed, 32);
+    var pk: u8[32];
+    ed25519_pubkey(c->seed, &pk[0]);
+    let leaf = c->chain[0] as *X509;
+    if (leaf->key_type != 1 || kct_eq(leaf->key, &pk[0], 32) == 0) { return -1; }    // key must match the certificate
+    c->have_key = 1;
+    return cnt;
+}
+fn kt_ctx_set_alpn(c: *Ctx, protos: *u8, n: int) -> int {      // wire format: (len byte + name)*
+    var pos = 0;
+    while (pos < n) { let l: int = protos[pos]; if (l == 0) { return -1; } pos += 1 + l; }
+    if (pos != n || n > 255) { return -1; }
+    if (c->alpn != null) { kfree(c->alpn as int); }
+    c->alpn = kalloc(n); kmemcpy(c->alpn, protos, n); c->alpn_len = n;
+    return 0;
+}
+fn kt_ctx_set_flags(c: *Ctx, flags: int) { c->flags = flags; }
+// bitmask of enabled suites: 1 = AES-128-GCM, 2 = AES-256-GCM, 4 = ChaCha20-Poly1305 (0 = all)
+fn kt_ctx_set_suites(c: *Ctx, mask: int) { c->suites = mask; }
+fn kt_ctx_set_time(c: *Ctx, unix_time: int) { c->now = unix_time; }
+
+// ---------------------------------------------------------------- connection
+fn kt_conn_new(c: *Ctx, is_server: int, host: *u8, hlen: int) -> *Tls { return tls_new(c, is_server, host, hlen); }
+fn kt_conn_free(t: *Tls) { tls_free(t); }
+fn kt_conn_start(t: *Tls) -> int { return tls_start(t); }                 // client: queue ClientHello
+fn kt_conn_feed(t: *Tls, d: *u8, n: int) -> int { return tls_feed(t, d, n); }
+fn kt_conn_pending(t: *Tls) -> int { return t->outb->len; }
+fn kt_conn_take(t: *Tls, out: *u8, cap: int) -> int { return tls_take(t, out, cap); }
+fn kt_conn_read(t: *Tls, out: *u8, cap: int) -> int { return tls_read(t, out, cap); }
+fn kt_conn_write(t: *Tls, d: *u8, n: int) -> int { return tls_write(t, d, n); }
+fn kt_conn_close(t: *Tls) -> int { return tls_close(t); }
+fn kt_conn_key_update(t: *Tls) -> int { if (t->state != ST_CONNECTED) { return -1; } send_key_update(t, 1); return 0; }
+fn kt_conn_handshake_done(t: *Tls) -> int { return (t->state == ST_CONNECTED) ? 1 : 0; }
+fn kt_conn_state(t: *Tls) -> int { return t->state; }
+fn kt_conn_error(t: *Tls) -> int { return t->err; }              // TLS alert code; 0x1xx = alert received from the peer
+fn kt_conn_verify_result(t: *Tls) -> int { return t->verify_err; }  // 0 = OK, else X_* (see ktls.h)
+fn kt_conn_peer_closed(t: *Tls) -> int { return t->peer_closed; }
+fn kt_conn_cipher(t: *Tls) -> int { return t->suite; }
+fn kt_conn_alpn(t: *Tls, out: *u8, cap: int) -> int {
+    if (t->alpn_sel == null || t->alpn_sel_len > cap) { return 0; }
+    kmemcpy(out, t->alpn_sel, t->alpn_sel_len); return t->alpn_sel_len;
+}
+fn kt_conn_sni(t: *Tls, out: *u8, cap: int) -> int {            // server: name the client asked for
+    if (t->sni == null || t->sni_len > cap) { return 0; }
+    kmemcpy(out, t->sni, t->sni_len); return t->sni_len;
+}
+// DER of the peer's certificate at `index` (0 = leaf). Returns its length (copies if cap is large enough) or -1.
+fn kt_conn_peer_cert(t: *Tls, index: int, out: *u8, cap: int) -> int {
+    if (index < 0 || index >= t->npeer) { return -1; }
+    let c = t->peer_chain[index] as *X509;
+    if (c->der_len <= cap) { kmemcpy(out, c->der, c->der_len); }
+    return c->der_len;
+}

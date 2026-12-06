@@ -1,0 +1,43 @@
+// util.kc -- byte-level helpers shared by every KTLS module.
+// Conventions: buffers are *u8 + explicit length; 32-bit quantities live in `int`
+// (64-bit) and are masked with 0xffffffff after every operation that can overflow.
+// Functions are `static`: visible to all KTLS source files, never exported from the .so.
+
+static fn kmemcpy(dst: *u8, src: *u8, n: int) {
+    if (dst == src) { return; }
+    if (dst < src) { for (i in 0..n) { dst[i] = src[i]; } }
+    else { var i = n - 1; while (i >= 0) { dst[i] = src[i]; i--; } }
+}
+static fn kmemset(dst: *u8, v: int, n: int) { for (i in 0..n) { dst[i] = v; } }
+
+// Wipe that the optimizer must not drop: -O0/-O2 here never delete dead stores,
+// but the volatile-style loop keeps intent explicit and works through a pointer.
+static fn kwipe(dst: *u8, n: int) { for (i in 0..n) { dst[i] = 0; } }
+
+// Constant-time equality: returns 1 when equal. No early exit.
+static fn kct_eq(a: *u8, b: *u8, n: int) -> int {
+    var d = 0;
+    for (i in 0..n) { d = d | (a[i] ^ b[i]); }
+    return ((d - 1) >>> 63) & 1;       // d == 0 -> 1, else 0 (d is in 0..255)
+}
+
+static fn ld32be(p: *u8) -> int { return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+static fn ld32le(p: *u8) -> int { return p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24); }
+static fn ld64be(p: *u8) -> int { return (ld32be(p) << 32) | ld32be(p + 4); }
+static fn ld16be(p: *u8) -> int { return (p[0] << 8) | p[1]; }
+static fn ld24be(p: *u8) -> int { return (p[0] << 16) | (p[1] << 8) | p[2]; }
+static fn st32be(p: *u8, v: int) { p[0] = (v >>> 24) & 255; p[1] = (v >>> 16) & 255; p[2] = (v >>> 8) & 255; p[3] = v & 255; }
+static fn st32le(p: *u8, v: int) { p[0] = v & 255; p[1] = (v >>> 8) & 255; p[2] = (v >>> 16) & 255; p[3] = (v >>> 24) & 255; }
+static fn st64be(p: *u8, v: int) { st32be(p, v >>> 32); st32be(p + 4, v & 0xffffffff); }
+static fn st64le(p: *u8, v: int) { st32le(p, v & 0xffffffff); st32le(p + 4, v >>> 32); }
+static fn st16be(p: *u8, v: int) { p[0] = (v >>> 8) & 255; p[1] = v & 255; }
+static fn st24be(p: *u8, v: int) { p[0] = (v >>> 16) & 255; p[1] = (v >>> 8) & 255; p[2] = v & 255; }
+
+static fn rotl32(x: int, n: int) -> int { return ((x << n) | (x >>> (32 - n))) & 0xffffffff; }
+static fn rotr32(x: int, n: int) -> int { return ((x >>> n) | (x << (32 - n))) & 0xffffffff; }
+static fn rotr64(x: int, n: int) -> int { return (x >>> n) | (x << (64 - n)); }
+
+// Heap: heap.kc (private allocator, zeroed memory).
+import "heap.kc";
+static fn kalloc(n: int) -> *u8 { return alloc(n) as *u8; }
+static fn kfree_wipe(p: *u8, n: int) { if (p == null) { return; } kwipe(p, n); kfree(p as int); }

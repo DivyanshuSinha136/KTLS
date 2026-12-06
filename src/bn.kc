@@ -1,0 +1,137 @@
+// bn.kc -- fixed-size big integers on 32-bit limbs (little-endian, one limb per int) and Montgomery
+// arithmetic. Used ONLY for signature VERIFICATION, i.e. on public data: nothing here is constant time.
+import "util.kc";
+
+const BN_MAXLIMBS = 260;            // 8320 bits
+
+struct Mont { m: *int, n: int, n0: int, rr: *int, one: *int }
+
+static fn bn_from_bytes(out: *int, n: int, b: *u8, len: int) {    // big-endian bytes -> n limbs
+    for (i in 0..n) { out[i] = 0; }
+    for (i in 0..len) {
+        let bytepos = len - 1 - i;                                // significance of this byte
+        let limb = bytepos / 4;
+        if (limb < n) { out[limb] = out[limb] | (b[i] << (8 * (bytepos % 4))); }
+    }
+}
+static fn bn_to_bytes(a: *int, n: int, out: *u8, len: int) {
+    for (i in 0..len) {
+        let bytepos = len - 1 - i;
+        let limb = bytepos / 4;
+        out[i] = limb < n ? (a[limb] >>> (8 * (bytepos % 4))) & 255 : 0;
+    }
+}
+static fn bn_cmp(a: *int, b: *int, n: int) -> int {
+    var i = n - 1;
+    while (i >= 0) { if (a[i] != b[i]) { return a[i] > b[i] ? 1 : -1; } i--; }
+    return 0;
+}
+static fn bn_is_zero(a: *int, n: int) -> int { for (i in 0..n) { if (a[i] != 0) { return 0; } } return 1; }
+static fn bn_sub(a: *int, b: *int, n: int) -> int {              // a -= b, returns borrow
+    var br = 0;
+    for (i in 0..n) {
+        let d = a[i] - b[i] - br;
+        a[i] = d & 0xffffffff; br = (d >>> 63) & 1;
+    }
+    return br;
+}
+static fn bn_add(a: *int, b: *int, n: int) -> int {              // a += b, returns carry
+    var c = 0;
+    for (i in 0..n) { let s = a[i] + b[i] + c; a[i] = s & 0xffffffff; c = s >>> 32; }
+    return c;
+}
+static fn bn_bits(a: *int, n: int) -> int {
+    var i = n - 1;
+    while (i >= 0 && a[i] == 0) { i--; }
+    if (i < 0) { return 0; }
+    var b = 32;
+    while (b > 0 && ((a[i] >>> (b - 1)) & 1) == 0) { b--; }
+    return i * 32 + b;
+}
+
+static fn mont_new(mbytes: *u8, len: int) -> *Mont {
+    let c = alloc(sizeof(Mont)) as *Mont;
+    var first = 0;
+    while (first < len && mbytes[first] == 0) { first++; }
+    let n = (len - first + 3) / 4;
+    c->n = n;
+    c->m = alloc(n * 8 * 3 + 8) as *int;
+    c->rr = c->m + n; c->one = c->m + 2 * n;
+    bn_from_bytes(c->m, n, mbytes + first, len - first);
+    // n0 = -m^-1 mod 2^32 (Newton iteration; m must be odd)
+    let m0 = c->m[0];
+    var inv = m0;
+    for (i in 0..5) { inv = (inv * (2 - ((m0 * inv) & 0xffffffff))) & 0xffffffff; }
+    c->n0 = (0 - inv) & 0xffffffff;
+    // R mod m and R^2 mod m by repeated doubling
+    var x: int[BN_MAXLIMBS];
+    x[0] = 1;
+    for (i in 0..64 * n) {
+        var carry = 0;
+        for (j in 0..n) { let v = (x[j] << 1) | carry; x[j] = v & 0xffffffff; carry = v >>> 32; }
+        if (carry != 0 || bn_cmp(&x[0], c->m, n) >= 0) { bn_sub(&x[0], c->m, n); }
+        if (i == 32 * n - 1) { for (j in 0..n) { c->one[j] = x[j]; } }
+    }
+    for (j in 0..n) { c->rr[j] = x[j]; }
+    return c;
+}
+static fn mont_free(c: *Mont) { if (c == null) { return; } kfree(c->m as int); kfree(c as int); }
+
+static fn mont_mul(r: *int, a: *int, b: *int, c: *Mont) {
+    let n = c->n; let mod = c->m;
+    var t: int[BN_MAXLIMBS + 2];
+    for (i in 0..n) {
+        var carry = 0;
+        let bi = b[i];
+        for (j in 0..n) { let s = t[j] + a[j] * bi + carry; t[j] = s & 0xffffffff; carry = s >>> 32; }
+        var s = t[n] + carry;
+        t[n] = s & 0xffffffff; t[n + 1] = s >>> 32;
+        let mm = (t[0] * c->n0) & 0xffffffff;
+        s = t[0] + mm * mod[0];
+        carry = s >>> 32;
+        for (j in 1..n) { s = t[j] + mm * mod[j] + carry; t[j - 1] = s & 0xffffffff; carry = s >>> 32; }
+        s = t[n] + carry;
+        t[n - 1] = s & 0xffffffff; carry = s >>> 32;
+        t[n] = t[n + 1] + carry;
+    }
+    if (t[n] != 0 || bn_cmp(&t[0], mod, n) >= 0) { bn_sub(&t[0], mod, n); }
+    for (i in 0..n) { r[i] = t[i]; }
+}
+static fn mont_to(r: *int, a: *int, c: *Mont) { mont_mul(r, a, c->rr, c); }
+static fn mont_from(r: *int, a: *int, c: *Mont) {
+    var one: int[BN_MAXLIMBS];
+    one[0] = 1;
+    mont_mul(r, a, &one[0], c);
+}
+// r = a^e (all in the Montgomery domain); e given as big-endian bytes
+static fn mont_exp(r: *int, a: *int, e: *u8, elen: int, c: *Mont) {
+    var acc: int[BN_MAXLIMBS];
+    var base: int[BN_MAXLIMBS];
+    let n = c->n;
+    for (i in 0..n) { acc[i] = c->one[i]; base[i] = a[i]; }
+    for (i in 0..elen) {
+        var bit = 7;
+        while (bit >= 0) {
+            mont_mul(&acc[0], &acc[0], &acc[0], c);
+            if (((e[i] >> bit) & 1) != 0) { mont_mul(&acc[0], &acc[0], &base[0], c); }
+            bit--;
+        }
+    }
+    for (i in 0..n) { r[i] = acc[i]; }
+}
+// modular add / sub in the field (operands < m)
+static fn fp_add(r: *int, a: *int, b: *int, c: *Mont) {
+    let n = c->n;
+    var t: int[BN_MAXLIMBS];
+    var carry = 0;
+    for (i in 0..n) { let s = a[i] + b[i] + carry; t[i] = s & 0xffffffff; carry = s >>> 32; }
+    if (carry != 0 || bn_cmp(&t[0], c->m, n) >= 0) { bn_sub(&t[0], c->m, n); }
+    for (i in 0..n) { r[i] = t[i]; }
+}
+static fn fp_sub(r: *int, a: *int, b: *int, c: *Mont) {
+    let n = c->n;
+    var t: int[BN_MAXLIMBS];
+    for (i in 0..n) { t[i] = a[i]; }
+    if (bn_sub(&t[0], b, n) != 0) { bn_add(&t[0], c->m, n); }
+    for (i in 0..n) { r[i] = t[i]; }
+}

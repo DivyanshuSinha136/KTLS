@@ -1,0 +1,151 @@
+// aes.kc -- AES-128/256 block encryption and GCM (NIST SP 800-38D).
+// The S-box lookup is table based: like every table AES it is not cache-timing
+// hardened; TLS_CHACHA20_POLY1305_SHA256 is the side-channel-clean suite. GHASH is
+// branch-free and table-free.
+import "util.kc";
+import "consts.kc";
+
+static fn xtime(a: int) -> int { return ((a << 1) ^ (((a >>> 7) & 1) * 0x1b)) & 255; }
+
+// rk: expanded key bytes (176 for AES-128, 240 for AES-256). Returns rounds.
+static fn aes_expand(key: *u8, klen: int, rk: *u8) -> int {
+    let nk = klen / 4;
+    let nr = nk + 6;
+    for (i in 0..klen) { rk[i] = key[i]; }
+    var rcon = 1;
+    var t: u8[4];
+    for (i in nk..4 * (nr + 1)) {
+        for (j in 0..4) { t[j] = rk[(i - 1) * 4 + j]; }
+        if (i % nk == 0) {
+            let x = t[0];
+            t[0] = SBOX[t[1]] ^ rcon; t[1] = SBOX[t[2]]; t[2] = SBOX[t[3]]; t[3] = SBOX[x];
+            rcon = xtime(rcon);
+        } else if (nk > 6 && i % nk == 4) {
+            for (j in 0..4) { t[j] = SBOX[t[j]]; }
+        }
+        for (j in 0..4) { rk[i * 4 + j] = rk[(i - nk) * 4 + j] ^ t[j]; }
+    }
+    return nr;
+}
+
+static fn aes_encrypt_block(rk: *u8, nr: int, inp: *u8, out: *u8) {
+    var s: u8[16];
+    for (i in 0..16) { s[i] = inp[i] ^ rk[i]; }
+    var t: u8[16];
+    for (r in 1..nr + 1) {
+        // SubBytes + ShiftRows
+        for (c in 0..4) { for (row in 0..4) { t[c * 4 + row] = SBOX[s[((c + row) & 3) * 4 + row]]; } }
+        if (r != nr) {
+            for (c in 0..4) {
+                let a0 = t[c * 4]; let a1 = t[c * 4 + 1]; let a2 = t[c * 4 + 2]; let a3 = t[c * 4 + 3];
+                let all = a0 ^ a1 ^ a2 ^ a3;
+                s[c * 4]     = a0 ^ all ^ xtime(a0 ^ a1);
+                s[c * 4 + 1] = a1 ^ all ^ xtime(a1 ^ a2);
+                s[c * 4 + 2] = a2 ^ all ^ xtime(a2 ^ a3);
+                s[c * 4 + 3] = a3 ^ all ^ xtime(a3 ^ a0);
+            }
+        } else { for (i in 0..16) { s[i] = t[i]; } }
+        for (i in 0..16) { s[i] = s[i] ^ rk[r * 16 + i]; }
+    }
+    for (i in 0..16) { out[i] = s[i]; }
+    kwipe(&s[0], 16); kwipe(&t[0], 16);
+}
+
+// ---- GHASH: Z = X * H over GF(2^128), operands as two big-endian 64-bit halves ----
+static fn gmul(xh: int, xl: int, hh: int, hl: int, out: *int) {
+    var zh = 0; var zl = 0;
+    var vh = hh; var vl = hl;
+    for (i in 0..128) {
+        let bit = i < 64 ? ((xh >>> (63 - i)) & 1) : ((xl >>> (127 - i)) & 1);
+        let m = -bit;
+        zh ^= vh & m; zl ^= vl & m;
+        let lsb = vl & 1;
+        vl = (vl >>> 1) | (vh << 63);
+        vh = (vh >>> 1) ^ (0xe100000000000000 & -lsb);
+    }
+    out[0] = zh; out[1] = zl;
+}
+
+// y = GHASH_H over data (zero-padded to 16-byte blocks), continuing from y[0..1]
+static fn ghash_update(y: *int, hh: int, hl: int, data: *u8, len: int) {
+    var z: int[2];
+    var pos = 0;
+    var blk: u8[16];
+    while (pos < len) {
+        let n = len - pos < 16 ? len - pos : 16;
+        kmemset(&blk[0], 0, 16);
+        for (i in 0..n) { blk[i] = data[pos + i]; }
+        gmul(y[0] ^ ld64be(&blk[0]), y[1] ^ ld64be(&blk[8]), hh, hl, &z[0]);
+        y[0] = z[0]; y[1] = z[1];
+        pos += n;
+    }
+}
+
+static fn gcm_ctr(rk: *u8, nr: int, j0: *u8, inp: *u8, out: *u8, len: int) {
+    var cb: u8[16];
+    var ks: u8[16];
+    for (i in 0..16) { cb[i] = j0[i]; }
+    var ctr = ld32be(&cb[12]);
+    var pos = 0;
+    while (pos < len) {
+        ctr = (ctr + 1) & 0xffffffff;
+        st32be(&cb[12], ctr);
+        aes_encrypt_block(rk, nr, &cb[0], &ks[0]);
+        let n = len - pos < 16 ? len - pos : 16;
+        for (i in 0..n) { out[pos + i] = inp[pos + i] ^ ks[i]; }
+        pos += n;
+    }
+    kwipe(&ks[0], 16);
+}
+
+static fn gcm_tag(rk: *u8, nr: int, iv: *u8, aad: *u8, aadlen: int, ct: *u8, ctlen: int, tag: *u8) {
+    var h: u8[16];
+    var zero: u8[16];
+    aes_encrypt_block(rk, nr, &zero[0], &h[0]);
+    let hh = ld64be(&h[0]); let hl = ld64be(&h[8]);
+    var y: int[2];
+    ghash_update(&y[0], hh, hl, aad, aadlen);
+    ghash_update(&y[0], hh, hl, ct, ctlen);
+    var lb: u8[16];
+    st64be(&lb[0], aadlen * 8); st64be(&lb[8], ctlen * 8);
+    ghash_update(&y[0], hh, hl, &lb[0], 16);
+    var j0: u8[16];
+    for (i in 0..12) { j0[i] = iv[i]; }
+    j0[15] = 1;
+    var ek: u8[16];
+    aes_encrypt_block(rk, nr, &j0[0], &ek[0]);
+    var sb: u8[16];
+    st64be(&sb[0], y[0]); st64be(&sb[8], y[1]);
+    for (i in 0..16) { tag[i] = sb[i] ^ ek[i]; }
+    kwipe(&h[0], 16);
+}
+
+// 96-bit IV only (all TLS 1.3 needs). out = ciphertext || 16-byte tag.
+static fn aesgcm_seal(key: *u8, klen: int, iv: *u8, aad: *u8, aadlen: int, pt: *u8, ptlen: int, out: *u8) {
+    var rk: u8[240];
+    let nr = aes_expand(key, klen, &rk[0]);
+    var j0: u8[16];
+    for (i in 0..12) { j0[i] = iv[i]; }
+    j0[15] = 1;
+    gcm_ctr(&rk[0], nr, &j0[0], pt, out, ptlen);
+    gcm_tag(&rk[0], nr, iv, aad, aadlen, out, ptlen, out + ptlen);
+    kwipe(&rk[0], 240);
+}
+
+static fn aesgcm_open(key: *u8, klen: int, iv: *u8, aad: *u8, aadlen: int, inp: *u8, inlen: int, out: *u8) -> int {
+    if (inlen < 16) { return 0; }
+    let ctlen = inlen - 16;
+    var rk: u8[240];
+    var tag: u8[16];
+    var j0: u8[16];
+    let nr = aes_expand(key, klen, &rk[0]);
+    gcm_tag(&rk[0], nr, iv, aad, aadlen, inp, ctlen, &tag[0]);
+    let ok = kct_eq(&tag[0], inp + ctlen, 16);
+    if (ok != 0) {
+        for (i in 0..12) { j0[i] = iv[i]; }
+        j0[15] = 1;
+        gcm_ctr(&rk[0], nr, &j0[0], inp, out, ctlen);
+    }
+    kwipe(&rk[0], 240);
+    return ok;
+}

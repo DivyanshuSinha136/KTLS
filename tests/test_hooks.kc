@@ -1,0 +1,14 @@
+import "x509.kc";
+fn kt_x_new(der: *u8, n: int) -> *X509 { return x509_new(der, n); }
+fn kt_x_verify(chain: *int, n: int, trust: *int, nt: int, host: *u8, hn: int, now: int, purpose: int) -> int { return x509_verify_chain(chain, n, trust, nt, host, hn, now, purpose); }
+fn kt_x_field(c: *X509, what: int) -> int {
+    if (what == 0) { return c->not_before; } if (what == 1) { return c->not_after; } if (what == 2) { return c->key_type; }
+    if (what == 3) { return c->is_ca; } if (what == 4) { return c->pathlen; } if (what == 5) { return c->sig_type; }
+    return -1;
+}
+fn kt_pem_next(s: *u8, n: int, pos: *int, out: *int) -> int { return pem_next(s, n, pos, "CERTIFICATE", 11, out); }
+fn kt_x_match(c: *X509, host: *u8, n: int) -> int { return x509_match_host(c, host, n); }
+fn kt_rsa_pkcs1(key: *u8, kl: int, hash: int, m: *u8, ml: int, sig: *u8, sl: int) -> int { return pk_rsa_pkcs1_verify(key, kl, hash, m, ml, sig, sl); }
+fn kt_rsa_pss(key: *u8, kl: int, hash: int, m: *u8, ml: int, sig: *u8, sl: int) -> int { return pk_rsa_pss_verify(key, kl, hash, m, ml, sig, sl); }
+fn kt_ecdsa(kt: int, key: *u8, kl: int, hash: int, m: *u8, ml: int, sig: *u8, sl: int) -> int { return pk_ecdsa_verify(kt, key, kl, hash, m, ml, sig, sl); }
+fn kt_x_err(der: *u8, n: int) -> int { var c: X509; return x509_parse(&c, der, n); }

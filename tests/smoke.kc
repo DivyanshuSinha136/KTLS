@@ -1,0 +1,12 @@
+// `kcs test` smoke test: known-answer checks through the package's public kt_* functions.
+import "../ktls.kc";
+
+fn main() -> int {
+    var h: u8[32];
+    kt_sha256("abc", 3, &h[0]);
+    if (h[0] != 0xba || h[1] != 0x78 || h[31] != 0xad) { return 1; }
+    var ctx = kt_ctx_new();
+    if (ctx == null) { return 2; }
+    kt_ctx_free(ctx);
+    return 0;
+}

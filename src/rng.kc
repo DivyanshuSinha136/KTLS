@@ -1,0 +1,44 @@
+// rng.kc -- operating-system randomness: Linux getrandom(2) (syscall 318); Windows BCryptGenRandom (bcrypt.dll); macOS arc4random_buf (libSystem).
+import "util.kc";
+
+#ifdef __WINDOWS__
+extern fn BCryptGenRandom(alg: *u8, buf: *u8, n: int, flags: int) -> int from "bcrypt.dll";
+
+// Fills buf with n random bytes. Returns 1 on success, 0 if the system refused.
+static fn os_random(buf: *u8, n: int) -> int {
+    var got = 0;
+    while (got < n) {
+        var chunk = n - got;
+        if (chunk > 0x10000000) { chunk = 0x10000000; }
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2; the NTSTATUS comes back in eax only (the upper half of rax is undefined)
+        if ((BCryptGenRandom(null, buf + got, chunk, 2) & 0xFFFFFFFF) != 0) { return 0; }
+        got += chunk;
+    }
+    return 1;
+}
+#else
+#ifdef __MACOS__
+extern fn arc4random_buf(buf: *u8, n: int);
+
+// Fills buf with n random bytes (kernel-seeded ChaCha20 CSPRNG; arc4random_buf cannot fail). Returns 1.
+static fn os_random(buf: *u8, n: int) -> int {
+    if (n > 0) { arc4random_buf(buf, n); }
+    return 1;
+}
+#else
+// Fills buf with n random bytes. Returns 1 on success, 0 if the kernel refused.
+static fn os_random(buf: *u8, n: int) -> int {
+    var got = 0;
+    var tries = 0;
+    while (got < n) {
+        let r = syscall(318, buf + got, n - got, 0);
+        if (r < 0) {
+            if (r == -4 && tries < 100) { tries++; continue; }     // EINTR
+            return 0;
+        }
+        got += r;
+    }
+    return 1;
+}
+#endif
+#endif

@@ -1,0 +1,102 @@
+// sha2.kc -- SHA-256, SHA-384, SHA-512 (FIPS 180-4), one-shot interface.
+import "util.kc";
+import "consts.kc";
+
+static fn sha256_block(st: *int, p: *u8) {
+    var w: int[64];
+    for (i in 0..16) { w[i] = ld32be(p + i * 4); }
+    for (i in 16..64) {
+        let a = w[i - 15]; let b = w[i - 2];
+        let s0 = rotr32(a, 7) ^ rotr32(a, 18) ^ (a >>> 3);
+        let s1 = rotr32(b, 17) ^ rotr32(b, 19) ^ (b >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
+    }
+    var a = st[0]; var b = st[1]; var c = st[2]; var d = st[3];
+    var e = st[4]; var f = st[5]; var g = st[6]; var h = st[7];
+    for (i in 0..64) {
+        let S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch = (e & f) ^ ((e ^ 0xffffffff) & g);
+        let t1 = (h + S1 + ch + K256[i] + w[i]) & 0xffffffff;
+        let S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let mj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (S0 + mj) & 0xffffffff;
+        h = g; g = f; f = e; e = (d + t1) & 0xffffffff;
+        d = c; c = b; b = a; a = (t1 + t2) & 0xffffffff;
+    }
+    st[0] = (st[0] + a) & 0xffffffff; st[1] = (st[1] + b) & 0xffffffff;
+    st[2] = (st[2] + c) & 0xffffffff; st[3] = (st[3] + d) & 0xffffffff;
+    st[4] = (st[4] + e) & 0xffffffff; st[5] = (st[5] + f) & 0xffffffff;
+    st[6] = (st[6] + g) & 0xffffffff; st[7] = (st[7] + h) & 0xffffffff;
+}
+
+static fn sha256(data: *u8, len: int, out: *u8) {
+    var st: int[8];
+    for (i in 0..8) { st[i] = IV256[i]; }
+    let nb = len / 64;
+    for (i in 0..nb) { sha256_block(&st[0], data + i * 64); }
+    var tail: u8[128];
+    let r = len - nb * 64;
+    for (i in 0..r) { tail[i] = data[nb * 64 + i]; }
+    tail[r] = 0x80;
+    let tl = r < 56 ? 64 : 128;
+    st64be(&tail[tl - 8], len * 8);
+    sha256_block(&st[0], &tail[0]);
+    if (tl == 128) { sha256_block(&st[0], &tail[64]); }
+    for (i in 0..8) { st32be(out + i * 4, st[i]); }
+}
+
+static fn sha512_block(st: *int, p: *u8) {
+    var w: int[80];
+    for (i in 0..16) { w[i] = ld64be(p + i * 8); }
+    for (i in 16..80) {
+        let a = w[i - 15]; let b = w[i - 2];
+        let s0 = rotr64(a, 1) ^ rotr64(a, 8) ^ (a >>> 7);
+        let s1 = rotr64(b, 19) ^ rotr64(b, 61) ^ (b >>> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    var a = st[0]; var b = st[1]; var c = st[2]; var d = st[3];
+    var e = st[4]; var f = st[5]; var g = st[6]; var h = st[7];
+    for (i in 0..80) {
+        let S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+        let ch = (e & f) ^ (~e & g);
+        let t1 = h + S1 + ch + K512[i] + w[i];
+        let S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+        let mj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = S0 + mj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+// outlen = 64 (SHA-512) or 48 (SHA-384)
+static fn sha512_core(data: *u8, len: int, out: *u8, is384: int) {
+    var st: int[8];
+    for (i in 0..8) { st[i] = is384 != 0 ? IV384[i] : IV512[i]; }
+    let nb = len / 128;
+    for (i in 0..nb) { sha512_block(&st[0], data + i * 128); }
+    var tail: u8[256];
+    let r = len - nb * 128;
+    for (i in 0..r) { tail[i] = data[nb * 128 + i]; }
+    tail[r] = 0x80;
+    let tl = r < 112 ? 128 : 256;
+    st64be(&tail[tl - 8], len * 8);          // upper 64 bits of the 128-bit length stay 0
+    sha512_block(&st[0], &tail[0]);
+    if (tl == 256) { sha512_block(&st[0], &tail[128]); }
+    var full: u8[64];
+    for (i in 0..8) { st64be(&full[i * 8], st[i]); }
+    let ol = is384 != 0 ? 48 : 64;
+    for (i in 0..ol) { out[i] = full[i]; }
+}
+static fn sha512(data: *u8, len: int, out: *u8) { sha512_core(data, len, out, 0); }
+static fn sha384(data: *u8, len: int, out: *u8) { sha512_core(data, len, out, 1); }
+
+// ---- algorithm-generic facade: alg 0 = SHA-256, 1 = SHA-384, 2 = SHA-512 ----
+static fn hash_len(alg: int) -> int { return alg == 0 ? 32 : (alg == 1 ? 48 : 64); }
+static fn hash_block(alg: int) -> int { return alg == 0 ? 64 : 128; }
+static fn hash_oneshot(alg: int, data: *u8, len: int, out: *u8) {
+    if (alg == 0) { sha256(data, len, out); }
+    else if (alg == 1) { sha384(data, len, out); }
+    else { sha512(data, len, out); }
+}

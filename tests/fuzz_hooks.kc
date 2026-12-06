@@ -1,0 +1,17 @@
+// TEST-ONLY: forces a connection into a given handshake state so the message parsers can be fuzzed
+// with plaintext records. Never part of libktls.so.
+import "tls.kc";
+fn kt_fz_ctx() -> *Ctx { return ctx_new(); }
+fn kt_fz_conn(c: *Ctx, is_server: int, state: int, suite: int, host: *u8, hl: int) -> *Tls {
+    let t = tls_new(c, is_server, host, hl);
+    t->state = state; suite_set(t, suite);
+    t->creq_ctx_len = 0;
+    return t;
+}
+fn kt_fz_feed(t: *Tls, d: *u8, n: int) -> int { return tls_feed(t, d, n); }
+fn kt_fz_free(t: *Tls) { tls_free(t); }
+fn kt_fz_ctx_free(c: *Ctx) { ctx_free(c); }
+fn kt_fz_chain(c: *Ctx, pem: *u8, n: int, seed: *u8) -> int { return ctx_pem(c, pem, n, 0) + (ctx_pem(c, pem, n, 1) * 0); }
+fn kt_fz_setkey(c: *Ctx, seed: *u8) { kmemcpy(c->seed, seed, 32); c->have_key = 1; }
+fn kt_fz_trust(c: *Ctx, pem: *u8, n: int) -> int { return ctx_pem(c, pem, n, 1); }
+fn kt_fz_flags(c: *Ctx, f: int) { c->flags = f; c->now = 1795000000; }

@@ -1,0 +1,479 @@
+// x509.kc -- strict DER reader, X.509 v3 certificate parser, PEM decoding and
+// RFC 5280-style path validation (validity, CA/pathLen/keyUsage/EKU, hostname/IP
+// matching, fail-closed on unknown critical extensions).
+import "util.kc";
+import "sha2.kc";
+import "curve25519.kc";
+import "der.kc";
+import "pkverify.kc";
+
+// ---- verification error codes (0 = ok) -------------------------------------
+const X_OK = 0;
+const X_PARSE = 1;
+const X_EXPIRED = 2;
+const X_NOT_YET = 3;
+const X_UNTRUSTED = 4;
+const X_HOSTNAME = 5;
+const X_BADSIG = 6;
+const X_NOT_CA = 7;
+const X_PATHLEN = 8;
+const X_UNSUPPORTED = 9;
+const X_KEYUSAGE = 10;
+const X_CRITICAL = 11;
+const X_EMPTY = 12;
+
+struct X509 {
+    der: *u8, der_len: int,
+    tbs: *u8, tbs_len: int,
+    issuer: *u8, issuer_len: int,
+    subject: *u8, subject_len: int,
+    not_before: int, not_after: int,
+    sig_type: int, sig_hash: int, sig: *u8, sig_len: int,
+    key_type: int, key: *u8, key_len: int,
+    san: *u8, san_len: int,
+    has_bc: int, is_ca: int, pathlen: int,
+    has_ku: int, ku: int,
+    has_eku: int, eku: *u8, eku_len: int,
+    version: int
+}
+
+// ---- OIDs (DER content bytes) ----------------------------------------------
+static var OID_ED25519: u8[3] = [0x2b, 0x65, 0x70];
+static var OID_RSA_ENC: u8[9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+static var OID_RSA_SHA256: u8[9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+static var OID_RSA_SHA384: u8[9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+static var OID_RSA_SHA512: u8[9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+static var OID_EC_PUB: u8[7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+static var OID_P256: u8[8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+static var OID_P384: u8[5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+static var OID_ECDSA_SHA256: u8[8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+static var OID_ECDSA_SHA384: u8[8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+static var OID_ECDSA_SHA512: u8[8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+static var OID_SAN: u8[3] = [0x55, 0x1d, 0x11];
+static var OID_BC: u8[3] = [0x55, 0x1d, 0x13];
+static var OID_KU: u8[3] = [0x55, 0x1d, 0x0f];
+static var OID_EKU: u8[3] = [0x55, 0x1d, 0x25];
+static var OID_SKI: u8[3] = [0x55, 0x1d, 0x0e];
+static var OID_AKI: u8[3] = [0x55, 0x1d, 0x23];
+static var OID_CRLDP: u8[3] = [0x55, 0x1d, 0x1f];
+static var OID_CPOL: u8[3] = [0x55, 0x1d, 0x20];
+static var OID_AIA: u8[8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
+static var OID_SCT: u8[10] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
+static var OID_SERVERAUTH: u8[8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+static var OID_CLIENTAUTH: u8[8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+static var OID_ANYEKU: u8[4] = [0x55, 0x1d, 0x25, 0x00];
+
+static fn oid_eq(p: *u8, n: int, q: *u8, qn: int) -> int {
+    if (n != qn) { return 0; }
+    for (i in 0..n) { if (p[i] != q[i]) { return 0; } }
+    return 1;
+}
+
+static fn days_from_civil(y: int, m: int, d: int) -> int {
+    var yy = y;
+    if (m <= 2) { yy = y - 1; }
+    let era = (yy >= 0 ? yy : yy - 399) / 400;
+    let yoe = yy - era * 400;
+    let mp = m > 2 ? m - 3 : m + 9;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static fn dig2(p: *u8) -> int {
+    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') { return -1; }
+    return (p[0] - '0') * 10 + (p[1] - '0');
+}
+// UTCTime (tag 0x17, "YYMMDDHHMMSSZ") / GeneralizedTime (0x18, "YYYYMMDDHHMMSSZ") -> unix seconds, -1 on error
+static fn der_time(tag: int, p: *u8, n: int) -> int {
+    var y = 0; var o = 0;
+    if (tag == 0x17) {
+        if (n != 13 || p[12] != 'Z') { return -1; }
+        let yy = dig2(p);
+        if (yy < 0) { return -1; }
+        y = yy >= 50 ? 1900 + yy : 2000 + yy; o = 2;
+    } else if (tag == 0x18) {
+        if (n != 15 || p[14] != 'Z') { return -1; }
+        let a = dig2(p); let b = dig2(p + 2);
+        if (a < 0 || b < 0) { return -1; }
+        y = a * 100 + b; o = 4;
+    } else { return -1; }
+    let mo = dig2(p + o); let d = dig2(p + o + 2); let hh = dig2(p + o + 4);
+    let mi = dig2(p + o + 6); let ss = dig2(p + o + 8);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 60) { return -1; }
+    return days_from_civil(y, mo, d) * 86400 + hh * 3600 + mi * 60 + ss;
+}
+
+// ---- certificate parsing ---------------------------------------------------
+static fn sigalg_decode(c: *X509, b: *u8, vs: int, ve: int) -> int {
+    var h: int[3];
+    if (der_at(b, vs, ve, &h[0]) == 0 || h[0] != 6) { return 0; }
+    let o = b + h[1]; let on = h[2] - h[1];
+    c->sig_type = 0; c->sig_hash = -1;
+    if (oid_eq(o, on, &OID_ED25519[0], 3) != 0) { c->sig_type = 1; }
+    else if (oid_eq(o, on, &OID_RSA_SHA256[0], 9) != 0) { c->sig_type = 2; c->sig_hash = 0; }
+    else if (oid_eq(o, on, &OID_RSA_SHA384[0], 9) != 0) { c->sig_type = 2; c->sig_hash = 1; }
+    else if (oid_eq(o, on, &OID_RSA_SHA512[0], 9) != 0) { c->sig_type = 2; c->sig_hash = 2; }
+    else if (oid_eq(o, on, &OID_ECDSA_SHA256[0], 8) != 0) { c->sig_type = 4; c->sig_hash = 0; }
+    else if (oid_eq(o, on, &OID_ECDSA_SHA384[0], 8) != 0) { c->sig_type = 4; c->sig_hash = 1; }
+    else if (oid_eq(o, on, &OID_ECDSA_SHA512[0], 8) != 0) { c->sig_type = 4; c->sig_hash = 2; }
+    return 1;                                               // unknown algorithms parse fine; verification fails closed
+}
+
+static fn ext_known(o: *u8, n: int) -> int {
+    if (oid_eq(o, n, &OID_SAN[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_BC[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_KU[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_EKU[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_SKI[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_AKI[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_CRLDP[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_CPOL[0], 3) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_AIA[0], 8) != 0) { return 1; }
+    if (oid_eq(o, n, &OID_SCT[0], 10) != 0) { return 1; }
+    return 0;
+}
+
+// Parses the extensions SEQUENCE content [vs, ve). Returns an X_ error code.
+static fn parse_exts(c: *X509, b: *u8, vs: int, ve: int) -> int {
+    var h: int[3]; var e: int[3]; var f: int[3]; var g: int[3];
+    var pos = vs;
+    while (pos < ve) {
+        if (der_at(b, pos, ve, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }
+        let next = h[2];
+        var q = h[1];
+        if (der_at(b, q, next, &e[0]) == 0 || e[0] != 6) { return X_PARSE; }
+        let oid = b + e[1]; let oidn = e[2] - e[1];
+        q = e[2];
+        var critical = 0;
+        if (der_at(b, q, next, &e[0]) == 0) { return X_PARSE; }
+        if (e[0] == 1) {                                    // BOOLEAN critical
+            if (e[2] - e[1] != 1) { return X_PARSE; }
+            critical = b[e[1]] != 0 ? 1 : 0;
+            q = e[2];
+            if (der_at(b, q, next, &e[0]) == 0) { return X_PARSE; }
+        }
+        if (e[0] != 4 || e[2] != next) { return X_PARSE; }
+        let vstart = e[1]; let vend = e[2];
+        if (oid_eq(oid, oidn, &OID_SAN[0], 3) != 0) { c->san = b + vstart; c->san_len = vend - vstart; }
+        else if (oid_eq(oid, oidn, &OID_BC[0], 3) != 0) {
+            c->has_bc = 1; c->pathlen = -1;
+            if (der_at(b, vstart, vend, &f[0]) == 0 || f[0] != 0x30) { return X_PARSE; }
+            var r = f[1];
+            if (r < f[2]) {
+                if (der_at(b, r, f[2], &g[0]) == 0) { return X_PARSE; }
+                if (g[0] == 1) { if (g[2] - g[1] != 1) { return X_PARSE; } c->is_ca = b[g[1]] != 0 ? 1 : 0; r = g[2]; }
+            }
+            if (r < f[2]) {
+                if (der_at(b, r, f[2], &g[0]) == 0 || g[0] != 2 || g[2] - g[1] < 1 || g[2] - g[1] > 2) { return X_PARSE; }
+                var pl = 0;
+                for (k in g[1]..g[2]) { pl = (pl << 8) | b[k]; }
+                c->pathlen = pl;
+            }
+        } else if (oid_eq(oid, oidn, &OID_KU[0], 3) != 0) {
+            if (der_at(b, vstart, vend, &f[0]) == 0 || f[0] != 3 || f[2] - f[1] < 2) { return X_PARSE; }
+            c->has_ku = 1;
+            c->ku = b[f[1] + 1] << 8;
+            if (f[2] - f[1] > 2) { c->ku = c->ku | b[f[1] + 2]; }
+        } else if (oid_eq(oid, oidn, &OID_EKU[0], 3) != 0) {
+            if (der_at(b, vstart, vend, &f[0]) == 0 || f[0] != 0x30) { return X_PARSE; }
+            c->has_eku = 1; c->eku = b + f[1]; c->eku_len = f[2] - f[1];
+        } else if (critical != 0 && ext_known(oid, oidn) == 0) { return X_CRITICAL; }
+        pos = next;
+    }
+    return X_OK;
+}
+
+// der must stay alive as long as the X509 (all pointers point into it).
+static fn x509_parse(c: *X509, der: *u8, len: int) -> int {
+    var h: int[3]; var t: int[3]; var v: int[3]; var s: int[3];
+    c->der = der; c->der_len = len; c->pathlen = -1;
+    if (der_at(der, 0, len, &h[0]) == 0 || h[0] != 0x30 || h[2] != len) { return X_PARSE; }
+    let os = h[1]; let oe = h[2];
+    if (der_at(der, os, oe, &t[0]) == 0 || t[0] != 0x30) { return X_PARSE; }
+    c->tbs = der + os; c->tbs_len = t[2] - os;
+    let te = t[2];
+    // outer signatureAlgorithm + signature
+    if (der_at(der, te, oe, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }
+    let outer_alg_s = te; let outer_alg_e = h[2];
+    if (sigalg_decode(c, der, h[1], h[2]) == 0) { return X_PARSE; }
+    if (der_at(der, h[2], oe, &s[0]) == 0 || s[0] != 3 || s[2] != oe || s[2] - s[1] < 1 || der[s[1]] != 0) { return X_PARSE; }
+    c->sig = der + s[1] + 1; c->sig_len = s[2] - s[1] - 1;
+    // tbsCertificate
+    var pos = t[1];
+    if (der_at(der, pos, te, &h[0]) == 0) { return X_PARSE; }
+    c->version = 0;
+    if (h[0] == 0xa0) {
+        if (der_at(der, h[1], h[2], &v[0]) == 0 || v[0] != 2 || v[2] - v[1] != 1) { return X_PARSE; }
+        c->version = der[v[1]];
+        pos = h[2];
+        if (der_at(der, pos, te, &h[0]) == 0) { return X_PARSE; }
+    }
+    if (c->version > 2) { return X_PARSE; }
+    if (h[0] != 2) { return X_PARSE; }                      // serialNumber
+    pos = h[2];
+    if (der_at(der, pos, te, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }
+    // signature AlgorithmIdentifier inside the TBS must be identical to the outer one
+    if (oid_eq(der + pos, h[2] - pos, der + outer_alg_s, outer_alg_e - outer_alg_s) == 0) { return X_PARSE; }
+    pos = h[2];
+    if (der_at(der, pos, te, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }
+    c->issuer = der + pos; c->issuer_len = h[2] - pos; pos = h[2];
+    if (der_at(der, pos, te, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }    // validity
+    if (der_at(der, h[1], h[2], &v[0]) == 0) { return X_PARSE; }
+    c->not_before = der_time(v[0], der + v[1], v[2] - v[1]);
+    if (der_at(der, v[2], h[2], &v[0]) == 0) { return X_PARSE; }
+    c->not_after = der_time(v[0], der + v[1], v[2] - v[1]);
+    if (c->not_before < 0 || c->not_after < 0) { return X_PARSE; }
+    pos = h[2];
+    if (der_at(der, pos, te, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }
+    c->subject = der + pos; c->subject_len = h[2] - pos; pos = h[2];
+    // SubjectPublicKeyInfo
+    if (der_at(der, pos, te, &h[0]) == 0 || h[0] != 0x30) { return X_PARSE; }
+    let spki_end = h[2];
+    var a: int[3]; var o: int[3]; var pm: int[3];
+    if (der_at(der, h[1], spki_end, &a[0]) == 0 || a[0] != 0x30) { return X_PARSE; }
+    if (der_at(der, a[1], a[2], &o[0]) == 0 || o[0] != 6) { return X_PARSE; }
+    if (der_at(der, a[2], spki_end, &s[0]) == 0 || s[0] != 3 || s[2] != spki_end || s[2] - s[1] < 1 || der[s[1]] != 0) { return X_PARSE; }
+    c->key = der + s[1] + 1; c->key_len = s[2] - s[1] - 1;
+    c->key_type = 0;
+    let koid = der + o[1]; let koidn = o[2] - o[1];
+    if (oid_eq(koid, koidn, &OID_ED25519[0], 3) != 0) { if (c->key_len == 32) { c->key_type = 1; } }
+    else if (oid_eq(koid, koidn, &OID_RSA_ENC[0], 9) != 0) { c->key_type = 2; }
+    else if (oid_eq(koid, koidn, &OID_EC_PUB[0], 7) != 0) {
+        if (der_at(der, o[2], a[2], &pm[0]) != 0 && pm[0] == 6) {
+            if (oid_eq(der + pm[1], pm[2] - pm[1], &OID_P256[0], 8) != 0) { c->key_type = 3; }
+            else if (oid_eq(der + pm[1], pm[2] - pm[1], &OID_P384[0], 5) != 0) { c->key_type = 4; }
+        }
+    }
+    pos = spki_end;
+    // optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+    while (pos < te) {
+        if (der_at(der, pos, te, &h[0]) == 0) { return X_PARSE; }
+        if (h[0] == 0xa3) {
+            if (c->version != 2) { return X_PARSE; }
+            if (der_at(der, h[1], h[2], &v[0]) == 0 || v[0] != 0x30 || v[2] != h[2]) { return X_PARSE; }
+            let r = parse_exts(c, der, v[1], v[2]);
+            if (r != X_OK) { return r; }
+        } else if (h[0] != 0xa1 && h[0] != 0xa2) { return X_PARSE; }
+        pos = h[2];
+    }
+    return X_OK;
+}
+
+static fn x509_new(der: *u8, len: int) -> *X509 {          // copies der, returns null on parse error
+    let c = alloc(sizeof(X509)) as *X509;
+    let copy = kalloc(len);
+    kmemcpy(copy, der, len);
+    if (x509_parse(c, copy, len) != X_OK) { kfree(copy as int); kfree(c as int); return null; }
+    return c;
+}
+static fn x509_free(c: *X509) { if (c == null) { return; } kfree(c->der as int); kfree(c as int); }
+
+// ---- signature check: does `issuer`'s key verify cert `c`? -------------------
+static fn x509_check_sig(c: *X509, issuer: *X509) -> int {
+    if (c->sig_type == 1) {
+        if (issuer->key_type != 1) { return 0; }
+        return ed25519_verify(issuer->key, c->tbs, c->tbs_len, c->sig);
+    }
+    if (c->sig_type == 2) {
+        if (issuer->key_type != 2) { return 0; }
+        return pk_rsa_pkcs1_verify(issuer->key, issuer->key_len, c->sig_hash, c->tbs, c->tbs_len, c->sig, c->sig_len);
+    }
+    if (c->sig_type == 4) {
+        if (issuer->key_type != 3 && issuer->key_type != 4) { return 0; }
+        return pk_ecdsa_verify(issuer->key_type, issuer->key, issuer->key_len, c->sig_hash, c->tbs, c->tbs_len, c->sig, c->sig_len);
+    }
+    return 0;
+}
+
+// ---- names -------------------------------------------------------------------
+static fn lc(c: int) -> int { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+// pattern (possibly "*.example.com") vs host, both without trailing dots.
+static fn dns_match(pat: *u8, pn: int, host: *u8, hn: int) -> int {
+    if (pn > 0 && pat[pn - 1] == '.') { pn--; }
+    if (hn > 0 && host[hn - 1] == '.') { hn--; }
+    if (pn == 0 || hn == 0) { return 0; }
+    var ps = 0; var hs = 0;
+    if (pn >= 2 && pat[0] == '*' && pat[1] == '.') {
+        // wildcard covers exactly one non-empty label; the rest must have >= 2 labels
+        var dots = 0;
+        for (i in 2..pn) { if (pat[i] == '.') { dots++; } }
+        if (dots < 1) { return 0; }
+        var k = 0;
+        while (k < hn && host[k] != '.') { k++; }
+        if (k == 0 || k >= hn) { return 0; }
+        ps = 1; hs = k;
+    }
+    if (pn - ps != hn - hs) { return 0; }
+    for (i in 0..pn - ps) {
+        let a = pat[ps + i];
+        if (a == '*') { return 0; }
+        if (lc(a) != lc(host[hs + i])) { return 0; }
+    }
+    return 1;
+}
+
+// "a.b.c.d" -> 4 bytes in out, returns 1 if host is an IPv4 literal
+static fn parse_ipv4(s: *u8, n: int, out: *u8) -> int {
+    var part = 0; var digits = 0; var idx = 0;
+    for (i in 0..n) {
+        let ch = s[i];
+        if (ch >= '0' && ch <= '9') { part = part * 10 + (ch - '0'); digits++; if (part > 255 || digits > 3) { return 0; } }
+        else if (ch == '.') { if (digits == 0 || idx >= 3) { return 0; } out[idx] = part; idx++; part = 0; digits = 0; }
+        else { return 0; }
+    }
+    if (digits == 0 || idx != 3) { return 0; }
+    out[3] = part;
+    return 1;
+}
+
+static fn x509_match_host(c: *X509, host: *u8, hn: int) -> int {
+    if (c->san == null) { return 0; }                       // no SAN: no CN fallback (RFC 6125 / modern practice)
+    var ip: u8[4];
+    let isip = parse_ipv4(host, hn, &ip[0]);
+    var h: int[3];
+    if (der_at(c->san, 0, c->san_len, &h[0]) == 0 || h[0] != 0x30) { return 0; }
+    var pos = h[1]; let end = h[2];
+    var g: int[3];
+    while (pos < end) {
+        if (der_at(c->san, pos, end, &g[0]) == 0) { return 0; }
+        let n = g[2] - g[1];
+        if (isip == 0 && g[0] == 0x82) { if (dns_match(c->san + g[1], n, host, hn) != 0) { return 1; } }
+        if (isip != 0 && g[0] == 0x87 && n == 4) { if (oid_eq(c->san + g[1], 4, &ip[0], 4) != 0) { return 1; } }
+        pos = g[2];
+    }
+    return 0;
+}
+
+static fn x509_has_eku(c: *X509, which: int) -> int {       // 1 = serverAuth, 2 = clientAuth
+    if (c->has_eku == 0) { return 1; }                      // absent = any purpose
+    var h: int[3];
+    var pos = 0;
+    while (pos < c->eku_len) {
+        if (der_at(c->eku, pos, c->eku_len, &h[0]) == 0 || h[0] != 6) { return 0; }
+        let n = h[2] - h[1];
+        if (oid_eq(c->eku + h[1], n, &OID_ANYEKU[0], 4) != 0) { return 1; }
+        if (which == 1 && oid_eq(c->eku + h[1], n, &OID_SERVERAUTH[0], 8) != 0) { return 1; }
+        if (which == 2 && oid_eq(c->eku + h[1], n, &OID_CLIENTAUTH[0], 8) != 0) { return 1; }
+        pos = h[2];
+    }
+    return 0;
+}
+
+// ---- path validation -----------------------------------------------------------
+static fn x509_same(a: *X509, b: *X509) -> int {
+    return oid_eq(a->der, a->der_len, b->der, b->der_len);
+}
+static fn name_eq(a: *u8, an: int, b: *u8, bn: int) -> int { return oid_eq(a, an, b, bn); }  // byte-exact DN compare
+
+// Check one certificate's own constraints. idx = position in the chain (0 = leaf);
+// nca_below = number of intermediate CA certs between it and the leaf.
+static fn check_cert(c: *X509, idx: int, now: int, purpose: int) -> int {
+    if (now < c->not_before) { return X_NOT_YET; }
+    if (now > c->not_after) { return X_EXPIRED; }
+    if (idx == 0) {
+        if (c->has_ku != 0 && (c->ku & 0x8000) == 0) { return X_KEYUSAGE; }       // digitalSignature
+        if (x509_has_eku(c, purpose) == 0) { return X_KEYUSAGE; }
+    } else {
+        if (c->version != 2 || c->has_bc == 0 || c->is_ca == 0) { return X_NOT_CA; }
+        if (c->has_ku != 0 && (c->ku & 0x0400) == 0) { return X_KEYUSAGE; }       // keyCertSign
+    }
+    return X_OK;
+}
+
+// chain: array of *X509 (leaf first, n >= 1); trust: array of *X509 anchors.
+// host == null skips the name check (use only with explicit pinning / mutual-auth peers).
+static fn x509_verify_chain(chain: *int, n: int, trust: *int, nt: int, host: *u8, hn: int, now: int, purpose: int) -> int {
+    if (n < 1) { return X_EMPTY; }
+    let leaf = chain[0] as *X509;
+    if (host != null && x509_match_host(leaf, host, hn) == 0) { return X_HOSTNAME; }
+    var last_err = X_UNTRUSTED;
+    var i = 0;
+    while (i < n && i < 9) {
+        let c = chain[i] as *X509;
+        var r = check_cert(c, i, now, purpose);
+        if (r != X_OK) { return r; }
+        if (i >= 1 && c->pathlen >= 0 && (i - 1) > c->pathlen) { return X_PATHLEN; }
+        // trust anchors: exact match (pinned) or issued by an anchor
+        for (k in 0..nt) {
+            let a = trust[k] as *X509;
+            if (x509_same(a, c) != 0) { if (now < a->not_before) { return X_NOT_YET; } if (now > a->not_after) { return X_EXPIRED; } return X_OK; }
+        }
+        for (k in 0..nt) {
+            let a = trust[k] as *X509;
+            if (name_eq(a->subject, a->subject_len, c->issuer, c->issuer_len) == 0) { continue; }
+            if (a->has_bc != 0 && a->is_ca == 0) { continue; }
+            if (a->has_ku != 0 && (a->ku & 0x0400) == 0) { continue; }
+            if (a->pathlen >= 0 && i > a->pathlen) { last_err = X_PATHLEN; continue; }
+            if (x509_check_sig(c, a) == 0) { last_err = X_BADSIG; continue; }
+            if (now < a->not_before) { return X_NOT_YET; }
+            if (now > a->not_after) { return X_EXPIRED; }
+            return X_OK;
+        }
+        // otherwise the next certificate in the chain must be the issuer
+        if (i + 1 >= n) { return last_err; }
+        let nx = chain[i + 1] as *X509;
+        if (name_eq(nx->subject, nx->subject_len, c->issuer, c->issuer_len) == 0) { return X_UNTRUSTED; }
+        if (x509_check_sig(c, nx) == 0) { return X_BADSIG; }
+        i++;
+    }
+    return X_PATHLEN;
+}
+
+// ---- PEM -----------------------------------------------------------------------
+static fn b64v(c: int) -> int {
+    if (c >= 'A' && c <= 'Z') { return c - 'A'; }
+    if (c >= 'a' && c <= 'z') { return c - 'a' + 26; }
+    if (c >= '0' && c <= '9') { return c - '0' + 52; }
+    if (c == '+') { return 62; }
+    if (c == '/') { return 63; }
+    return -1;
+}
+// Decodes base64 (whitespace ignored). Returns bytes written or -1.
+static fn b64_decode(s: *u8, n: int, out: *u8) -> int {
+    var acc = 0; var bits = 0; var o = 0; var pad = 0;
+    for (i in 0..n) {
+        let ch = s[i];
+        if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') { continue; }
+        if (ch == '=') { pad++; continue; }
+        if (pad > 0) { return -1; }
+        let v = b64v(ch);
+        if (v < 0) { return -1; }
+        acc = (acc << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; out[o] = (acc >> bits) & 255; o++; }
+    }
+    return o;
+}
+static fn mem_find(h: *u8, hn: int, nd: *u8, nn: int, from: int) -> int {
+    var i = from;
+    while (i + nn <= hn) {
+        var k = 0;
+        while (k < nn && h[i + k] == nd[k]) { k++; }
+        if (k == nn) { return i; }
+        i++;
+    }
+    return -1;
+}
+// Extracts the next "-----BEGIN <label>-----" block at/after *pos. Returns DER length (alloc'd in *out) or -1 when none.
+static fn pem_next(s: *u8, n: int, pos: *int, label: *u8, ll: int, out: *int) -> int {
+    var beg: u8[40]; var fin: u8[40];
+    let hb = "-----BEGIN "; let he = "-----END "; let dd = "-----";
+    var bl = 0;
+    for (i in 0..11) { beg[bl] = hb[i]; bl++; }
+    for (i in 0..ll) { beg[bl] = label[i]; bl++; }
+    for (i in 0..5) { beg[bl] = dd[i]; bl++; }
+    var el = 0;
+    for (i in 0..9) { fin[el] = he[i]; el++; }
+    for (i in 0..ll) { fin[el] = label[i]; el++; }
+    for (i in 0..5) { fin[el] = dd[i]; el++; }
+    let a = mem_find(s, n, &beg[0], bl, pos[0]);
+    if (a < 0) { return -1; }
+    let bstart = a + bl;
+    let z = mem_find(s, n, &fin[0], el, bstart);
+    if (z < 0) { return -1; }
+    pos[0] = z + el;
+    let buf = kalloc((z - bstart) / 4 * 3 + 4);
+    let m = b64_decode(s + bstart, z - bstart, buf);
+    if (m < 0) { kfree(buf as int); return -2; }
+    out[0] = buf as int;
+    return m;
+}

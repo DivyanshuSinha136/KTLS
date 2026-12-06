@@ -1,0 +1,26 @@
+// der.kc -- strict DER element reader shared by the X.509 and public-key code.
+import "util.kc";
+
+// ---- strict DER ------------------------------------------------------------
+// Element at offset pos (before end): h[0]=tag, h[1]=content start, h[2]=content end (= next element).
+static fn der_at(b: *u8, pos: int, end: int, h: *int) -> int {
+    if (end - pos < 2) { return 0; }
+    let tag = b[pos];
+    if ((tag & 0x1f) == 0x1f) { return 0; }                 // high tag numbers: not used in X.509
+    var l: int = b[pos + 1];
+    var hl = 2;
+    if ((l & 0x80) != 0) {
+        let nb = l & 0x7f;
+        if (nb == 0 || nb > 3) { return 0; }                // indefinite / absurd length
+        if (end - pos < 2 + nb) { return 0; }
+        l = 0;
+        for (i in 0..nb) { l = (l << 8) | b[pos + 2 + i]; }
+        if (l < 128) { return 0; }                          // not minimal
+        if (b[pos + 2] == 0) { return 0; }
+        hl = 2 + nb;
+    }
+    if (l > end - pos - hl) { return 0; }
+    h[0] = tag; h[1] = pos + hl; h[2] = pos + hl + l;
+    return 1;
+}
+

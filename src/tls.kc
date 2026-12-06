@@ -1,0 +1,995 @@
+// tls.kc -- TLS 1.3 (RFC 8446) engine: record layer, key schedule, client and server handshakes.
+// Transport-agnostic: the caller feeds received bytes in and takes bytes to send out.
+import "util.kc";
+import "sha2.kc";
+import "hmac.kc";
+import "chachapoly.kc";
+import "aes.kc";
+import "curve25519.kc";
+import "rng.kc";
+import "buf.kc";
+import "x509.kc";
+
+// ---- configuration flags ----
+const F_INSECURE_NOVERIFY = 1;      // accept any peer certificate (testing only!)
+const F_NO_HOSTNAME = 2;            // skip the hostname check but still validate the chain
+const F_REQUEST_CLIENT_CERT = 4;    // server: ask for a client certificate (optional)
+const F_REQUIRE_CLIENT_CERT = 8;    // server: ask and fail without one
+
+// ---- states ----
+const ST_C_WAIT_SH = 1;
+const ST_C_WAIT_EE = 2;
+const ST_C_WAIT_CERT_CR = 3;
+const ST_C_WAIT_CERT = 4;
+const ST_C_WAIT_CV = 5;
+const ST_C_WAIT_FIN = 6;
+const ST_S_WAIT_CH = 10;
+const ST_S_WAIT_CH2 = 11;
+const ST_S_WAIT_CCERT = 12;
+const ST_S_WAIT_CCV = 13;
+const ST_S_WAIT_FIN = 14;
+const ST_CONNECTED = 20;
+const ST_CLOSED = 21;
+const ST_FAILED = 22;
+
+// ---- offsets in the secrets block ----
+const O_HS = 0;  const O_MS = 64;  const O_CHT = 128; const O_SHT = 192;
+const O_RTS = 256; const O_WTS = 320; const O_PRIV = 384; const O_PUB = 416;
+const O_RAND = 448; const O_SID = 480; const O_CAP = 512; const O_SAP = 576;
+const SEC_SIZE = 704;
+
+// ---- alert descriptions ----
+const A_CLOSE = 0; const A_UNEXPECTED = 10; const A_BAD_MAC = 20; const A_OVERFLOW = 22;
+const A_HANDSHAKE_FAIL = 40; const A_BAD_CERT = 42; const A_CERT_EXPIRED = 45; const A_UNKNOWN_CA = 48;
+const A_ILLEGAL_PARAM = 47; const A_DECODE = 50; const A_DECRYPT = 51; const A_VERSION = 70;
+const A_INTERNAL = 80; const A_MISSING_EXT = 109; const A_CERT_REQUIRED = 116; const A_NO_APP_PROTO = 120;
+
+struct Ctx {
+    trust: *int, ntrust: int, trust_cap: int,
+    chain: *int, nchain: int, chain_cap: int,
+    seed: *u8, have_key: int,
+    alpn: *u8, alpn_len: int,
+    flags: int, now: int, suites: int
+}
+
+struct Tls {
+    ctx: *Ctx, is_server: int, state: int,
+    suite: int, alg: int, hl: int, keylen: int,
+    sec: *u8, ks: *u8,
+    tr: *Buf, inb: *Buf, outb: *Buf, hsb: *Buf, appb: *Buf,
+    r_enc: int, w_enc: int, rseq: int, wseq: int,
+    host: *u8, host_len: int,
+    err: int, verify_err: int, peer_closed: int, sent_close: int,
+    hrr_done: int, sid_len: int, ccs_seen: int, got_cert_req: int,
+    peer_chain: *int, npeer: int, peer_leaf_ok: int,
+    alpn_sel: *u8, alpn_sel_len: int,
+    creq_ctx_len: int, client_wants_cert: int, sni: *u8, sni_len: int
+}
+
+static fn cstrlen(s: *u8) -> int { var n = 0; while (s[n] != 0) { n++; } return n; }
+#ifdef __WINDOWS__
+extern fn GetSystemTimeAsFileTime(ft: *int) from "kernel32.dll";
+// FILETIME = 100 ns ticks since 1601-01-01; Unix time = (ticks - 116444736000000000) / 10^7
+static fn os_time() -> int { var ft: int; GetSystemTimeAsFileTime(&ft); return (ft - 116444736000000000) / 10000000; }
+#else
+#ifdef __MACOS__
+extern fn time(t: *int) -> int;
+static fn os_time() -> int { return time(null); }
+#else
+static fn os_time() -> int { return syscall(201, 0); }
+#endif
+#endif
+static fn now_secs(c: *Ctx) -> int { if (c->now != 0) { return c->now; } return os_time(); }
+
+// ============================================================ suites / AEAD
+static fn suite_ok(s: int) -> int { return (s == 0x1301 || s == 0x1302 || s == 0x1303) ? 1 : 0; }
+static fn suite_enabled(c: *Ctx, s: int) -> int {
+    if (suite_ok(s) == 0) { return 0; }
+    if (c->suites == 0) { return 1; }
+    let bit = s == 0x1301 ? 1 : (s == 0x1302 ? 2 : 4);
+    return (c->suites & bit) != 0 ? 1 : 0;
+}
+static fn suite_set(t: *Tls, s: int) {
+    t->suite = s;
+    t->alg = s == 0x1302 ? 1 : 0;
+    t->hl = hash_len(t->alg);
+    t->keylen = s == 0x1301 ? 16 : 32;
+}
+static fn aead_seal(t: *Tls, key: *u8, nonce: *u8, aad: *u8, aadlen: int, pt: *u8, ptlen: int, out: *u8) {
+    if (t->suite == 0x1303) { chachapoly_seal(key, nonce, aad, aadlen, pt, ptlen, out); }
+    else { aesgcm_seal(key, t->keylen, nonce, aad, aadlen, pt, ptlen, out); }
+}
+static fn aead_open(t: *Tls, key: *u8, nonce: *u8, aad: *u8, aadlen: int, ct: *u8, ctlen: int, out: *u8) -> int {
+    if (t->suite == 0x1303) { return chachapoly_open(key, nonce, aad, aadlen, ct, ctlen, out); }
+    return aesgcm_open(key, t->keylen, nonce, aad, aadlen, ct, ctlen, out);
+}
+static fn make_nonce(iv: *u8, seq: int, n: *u8) {
+    for (i in 0..12) { n[i] = iv[i]; }
+    for (i in 0..8) { n[4 + i] = n[4 + i] ^ ((seq >>> (56 - 8 * i)) & 255); }
+}
+
+// ============================================================ key schedule
+static fn tr_hash(t: *Tls, out: *u8) { hash_oneshot(t->alg, t->tr->p, t->tr->len, out); }
+static fn tr_add(t: *Tls, p: *u8, n: int) { buf_put(t->tr, p, n); }
+
+static fn label(t: *Tls, secret: *u8, l: *u8, ctx: *u8, clen: int, out: *u8, olen: int) {
+    hkdf_expand_label(t->alg, secret, l, cstrlen(l), ctx, clen, out, olen);
+}
+// Derive-Secret(secret, label, Transcript-Hash(messages so far))
+static fn derive_secret_tr(t: *Tls, secret: *u8, l: *u8, out: *u8) {
+    var h: u8[64];
+    tr_hash(t, &h[0]);
+    label(t, secret, l, &h[0], t->hl, out, t->hl);
+}
+static fn derive_secret_empty(t: *Tls, secret: *u8, l: *u8, out: *u8) {
+    var h: u8[64];
+    hash_oneshot(t->alg, null, 0, &h[0]);
+    label(t, secret, l, &h[0], t->hl, out, t->hl);
+}
+static fn install_write(t: *Tls, secret: *u8) {
+    kmemcpy(t->sec + O_WTS, secret, t->hl);
+    label(t, secret, "key", null, 0, t->ks, t->keylen);
+    label(t, secret, "iv", null, 0, t->ks + 32, 12);
+    t->wseq = 0; t->w_enc = 1;
+}
+static fn install_read(t: *Tls, secret: *u8) {
+    kmemcpy(t->sec + O_RTS, secret, t->hl);
+    label(t, secret, "key", null, 0, t->ks + 64, t->keylen);
+    label(t, secret, "iv", null, 0, t->ks + 96, 12);
+    t->rseq = 0; t->r_enc = 1;
+}
+// after the (EC)DHE shared secret is known and the transcript holds ClientHello..ServerHello
+static fn schedule_handshake(t: *Tls, shared: *u8) {
+    var zero: u8[64]; var early: u8[64]; var derived: u8[64];
+    hkdf_extract(t->alg, null, 0, &zero[0], t->hl, &early[0]);
+    derive_secret_empty(t, &early[0], "derived", &derived[0]);
+    hkdf_extract(t->alg, &derived[0], t->hl, shared, 32, t->sec + O_HS);
+    derive_secret_tr(t, t->sec + O_HS, "c hs traffic", t->sec + O_CHT);
+    derive_secret_tr(t, t->sec + O_HS, "s hs traffic", t->sec + O_SHT);
+    kwipe(&early[0], 64); kwipe(&derived[0], 64);
+}
+// after the server Finished is in the transcript
+static fn schedule_application(t: *Tls) {
+    var zero: u8[64]; var derived: u8[64];
+    derive_secret_empty(t, t->sec + O_HS, "derived", &derived[0]);
+    hkdf_extract(t->alg, &derived[0], t->hl, &zero[0], t->hl, t->sec + O_MS);
+    derive_secret_tr(t, t->sec + O_MS, "c ap traffic", t->sec + O_CAP);
+    derive_secret_tr(t, t->sec + O_MS, "s ap traffic", t->sec + O_SAP);
+    kwipe(&derived[0], 64);
+}
+static fn finished_data(t: *Tls, base: *u8, out: *u8) {
+    var fk: u8[64]; var h: u8[64];
+    label(t, base, "finished", null, 0, &fk[0], t->hl);
+    tr_hash(t, &h[0]);
+    hmac(t->alg, &fk[0], t->hl, &h[0], t->hl, out);
+    kwipe(&fk[0], 64);
+}
+
+// ============================================================ records
+static fn rec_write_one(t: *Tls, typ: int, d: *u8, n: int) {
+    let o = t->outb;
+    if (t->w_enc == 0) {
+        b_u8(o, typ); b_u16(o, 0x0303); b_u16(o, n); buf_put(o, d, n);
+        return;
+    }
+    let ctlen = n + 1 + 16;
+    let inner = kalloc(n + 1);
+    kmemcpy(inner, d, n); inner[n] = typ;
+    var hdr: u8[5];
+    hdr[0] = 23; hdr[1] = 3; hdr[2] = 3; st16be(&hdr[3], ctlen);
+    var nonce: u8[12];
+    make_nonce(t->ks + 32, t->wseq, &nonce[0]);
+    buf_reserve(o, 5 + ctlen);
+    buf_put(o, &hdr[0], 5);
+    aead_seal(t, t->ks, &nonce[0], &hdr[0], 5, inner, n + 1, o->p + o->len);
+    o->len += ctlen;
+    t->wseq++;
+    kfree_wipe(inner, n + 1);
+}
+static fn rec_write(t: *Tls, typ: int, d: *u8, n: int) {
+    var pos = 0;
+    if (n == 0 && typ != 23) { return; }
+    while (pos < n) {
+        let c = n - pos < 16384 ? n - pos : 16384;
+        // AES-GCM / ChaCha20 confidentiality limit: rekey long before 2^24 records
+        if (t->w_enc != 0 && t->wseq >= 16000000 && typ == 23) { send_key_update(t, 1); }
+        rec_write_one(t, typ, d + pos, c);
+        pos += c;
+    }
+}
+static fn send_alert(t: *Tls, desc: int) {
+    var a: u8[2];
+    a[0] = desc == A_CLOSE ? 1 : 2; a[1] = desc;
+    rec_write_one(t, 21, &a[0], 2);
+}
+static fn tls_fail(t: *Tls, desc: int) -> int {
+    if (t->state != ST_FAILED && t->state != ST_CLOSED) { send_alert(t, desc); }
+    t->state = ST_FAILED;
+    if (t->err == 0) { t->err = desc; }
+    return -desc;
+}
+// handshake message: add to transcript, then protect + queue
+static fn hs_send(t: *Tls, m: *Buf) {
+    tr_add(t, m->p, m->len);
+    rec_write(t, 22, m->p, m->len);
+}
+static fn send_ccs(t: *Tls) {
+    var c: u8[1]; c[0] = 1;
+    let o = t->outb;
+    b_u8(o, 20); b_u16(o, 0x0303); b_u16(o, 1); b_u8(o, 1);
+}
+static fn send_key_update(t: *Tls, request: int) {
+    var m: u8[5];
+    m[0] = 24; m[1] = 0; m[2] = 0; m[3] = 1; m[4] = request;
+    rec_write_one(t, 22, &m[0], 5);                          // sent under the OLD key, then rotate
+    var ns: u8[64];
+    label(t, t->sec + O_WTS, "traffic upd", null, 0, &ns[0], t->hl);
+    install_write(t, &ns[0]);
+    kwipe(&ns[0], 64);
+}
+
+// ============================================================ certificates / signatures
+static var SIGALGS: int[6] = [0x0807, 0x0804, 0x0805, 0x0806, 0x0403, 0x0503];
+const NSIGALGS = 6;
+
+static fn cv_content(t: *Tls, server: int, out: *Buf) {
+    for (i in 0..64) { b_u8(out, 0x20); }
+    let s = server != 0 ? "TLS 1.3, server CertificateVerify" : "TLS 1.3, client CertificateVerify";
+    buf_put(out, s, cstrlen(s));
+    b_u8(out, 0);
+    var h: u8[64];
+    tr_hash(t, &h[0]);
+    buf_put(out, &h[0], t->hl);
+}
+static fn sig_scheme_ok(scheme: int, leaf: *X509) -> int {
+    if (scheme == 0x0807) { return leaf->key_type == 1 ? 1 : 0; }
+    if (scheme >= 0x0804 && scheme <= 0x0806) { return leaf->key_type == 2 ? 1 : 0; }
+    if (scheme == 0x0403) { return leaf->key_type == 3 ? 1 : 0; }
+    if (scheme == 0x0503) { return leaf->key_type == 4 ? 1 : 0; }
+    return 0;
+}
+static fn cv_verify(scheme: int, leaf: *X509, c: *u8, cl: int, sig: *u8, sl: int) -> int {
+    if (sig_scheme_ok(scheme, leaf) == 0) { return 0; }
+    if (scheme == 0x0807) { if (sl != 64) { return 0; } return ed25519_verify(leaf->key, c, cl, sig); }
+    if (scheme >= 0x0804 && scheme <= 0x0806) { return pk_rsa_pss_verify(leaf->key, leaf->key_len, scheme - 0x0804, c, cl, sig, sl); }
+    if (scheme == 0x0403) { return pk_ecdsa_verify(3, leaf->key, leaf->key_len, 0, c, cl, sig, sl); }
+    return pk_ecdsa_verify(4, leaf->key, leaf->key_len, 1, c, cl, sig, sl);
+}
+static fn free_peer(t: *Tls) {
+    if (t->peer_chain != null) {
+        for (i in 0..t->npeer) { x509_free(t->peer_chain[i] as *X509); }
+        kfree(t->peer_chain as int);
+    }
+    t->peer_chain = null; t->npeer = 0;
+}
+// Certificate message body (after type/len) -> t->peer_chain. Returns 0 or alert.
+static fn parse_certificate(t: *Tls, body: *u8, n: int) -> int {
+    var r: Rd; var lst: Rd; var e: Rd;
+    rd_init(&r, body, n);
+    let cl = rd_u8(&r);
+    if (cl != t->creq_ctx_len) { return A_ILLEGAL_PARAM; }
+    rd_bytes(&r, cl);
+    rd_sub(&r, rd_u24(&r), &lst);
+    if (r.bad != 0 || rd_left(&r) != 0) { return A_DECODE; }
+    free_peer(t);
+    t->peer_chain = alloc(10 * 8) as *int;
+    while (rd_left(&lst) > 0) {
+        let dl = rd_u24(&lst);
+        let der = rd_bytes(&lst, dl);
+        rd_sub(&lst, rd_u16(&lst), &e);                      // per-certificate extensions (ignored)
+        if (lst.bad != 0) { return A_DECODE; }
+        if (t->npeer >= 9) { return A_ILLEGAL_PARAM; }
+        let c = x509_new(der, dl);
+        if (c == null) { return A_BAD_CERT; }
+        t->peer_chain[t->npeer] = c as int;
+        t->npeer++;
+    }
+    return 0;
+}
+static fn verify_peer_chain(t: *Tls, purpose: int) -> int {      // returns alert or 0
+    let cx = t->ctx;
+    if ((cx->flags & F_INSECURE_NOVERIFY) != 0) { return 0; }
+    var host: *u8 = null; var hn = 0;
+    if (purpose == 1 && (cx->flags & F_NO_HOSTNAME) == 0) {
+        // clients must name the server they expect; without a name we fail closed
+        if (t->host == null) { t->verify_err = X_HOSTNAME; return A_BAD_CERT; }
+        host = t->host; hn = t->host_len;
+    }
+    let r = x509_verify_chain(t->peer_chain, t->npeer, cx->trust, cx->ntrust, host, hn, now_secs(cx), purpose);
+    t->verify_err = r;
+    if (r == X_OK) { return 0; }
+    if (r == X_EXPIRED || r == X_NOT_YET) { return A_CERT_EXPIRED; }
+    if (r == X_UNTRUSTED) { return A_UNKNOWN_CA; }
+    return A_BAD_CERT;
+}
+
+// builds Certificate + (optionally) CertificateVerify from our identity
+static fn send_certificate(t: *Tls, req_ctx: *u8, req_ctx_len: int) {
+    let cx = t->ctx;
+    let m = buf_new();
+    b_u8(m, 11);
+    let lp = b_begin24(m);
+    b_u8(m, req_ctx_len); buf_put(m, req_ctx, req_ctx_len);
+    let cp = b_begin24(m);
+    for (i in 0..cx->nchain) {
+        let c = cx->chain[i] as *X509;
+        b_u24(m, c->der_len); buf_put(m, c->der, c->der_len);
+        b_u16(m, 0);
+    }
+    b_end24(m, cp); b_end24(m, lp);
+    hs_send(t, m);
+    buf_free(m);
+}
+static fn send_cert_verify(t: *Tls, server: int) {
+    let cx = t->ctx;
+    let c = buf_new();
+    cv_content(t, server, c);
+    var sig: u8[64];
+    var pk: u8[32];
+    ed25519_pubkey(cx->seed, &pk[0]);
+    ed25519_sign(cx->seed, &pk[0], c->p, c->len, &sig[0]);
+    buf_free(c);
+    let m = buf_new();
+    b_u8(m, 15);
+    let lp = b_begin24(m);
+    b_u16(m, 0x0807); b_u16(m, 64); buf_put(m, &sig[0], 64);
+    b_end24(m, lp);
+    hs_send(t, m);
+    buf_free(m);
+}
+static fn send_finished(t: *Tls, base: *u8) {
+    var v: u8[64];
+    finished_data(t, base, &v[0]);
+    let m = buf_new();
+    b_u8(m, 20); b_u24(m, t->hl); buf_put(m, &v[0], t->hl);
+    hs_send(t, m);
+    buf_free(m);
+}
+
+// ============================================================ client
+static fn sni_ok(host: *u8, n: int) -> int {
+    var ip: u8[4];
+    if (n == 0 || n > 253) { return 0; }
+    if (parse_ipv4(host, n, &ip[0]) != 0) { return 0; }
+    return 1;
+}
+static fn build_client_hello(t: *Tls) {
+    let cx = t->ctx;
+    let m = buf_new();
+    b_u8(m, 1);
+    let lp = b_begin24(m);
+    b_u16(m, 0x0303);
+    buf_put(m, t->sec + O_RAND, 32);
+    b_u8(m, 32); buf_put(m, t->sec + O_SID, 32);
+    var ns = 0;
+    if (suite_enabled(cx, 0x1303) != 0) { ns++; } if (suite_enabled(cx, 0x1301) != 0) { ns++; } if (suite_enabled(cx, 0x1302) != 0) { ns++; }
+    b_u16(m, 2 * ns);
+    if (suite_enabled(cx, 0x1303) != 0) { b_u16(m, 0x1303); }
+    if (suite_enabled(cx, 0x1301) != 0) { b_u16(m, 0x1301); }
+    if (suite_enabled(cx, 0x1302) != 0) { b_u16(m, 0x1302); }
+    b_u8(m, 1); b_u8(m, 0);
+    let ep = b_begin16(m);
+    // supported_versions
+    b_u16(m, 0x002b); b_u16(m, 3); b_u8(m, 2); b_u16(m, 0x0304);
+    // supported_groups: x25519
+    b_u16(m, 0x000a); b_u16(m, 4); b_u16(m, 2); b_u16(m, 0x001d);
+    // signature_algorithms
+    b_u16(m, 0x000d); b_u16(m, 2 + 2 * NSIGALGS); b_u16(m, 2 * NSIGALGS);
+    for (i in 0..NSIGALGS) { b_u16(m, SIGALGS[i]); }
+    // key_share
+    b_u16(m, 0x0033); b_u16(m, 38); b_u16(m, 36); b_u16(m, 0x001d); b_u16(m, 32); buf_put(m, t->sec + O_PUB, 32);
+    if (sni_ok(t->host, t->host_len) != 0) {
+        b_u16(m, 0x0000); b_u16(m, t->host_len + 5); b_u16(m, t->host_len + 3); b_u8(m, 0);
+        b_u16(m, t->host_len); buf_put(m, t->host, t->host_len);
+    }
+    if (cx->alpn_len > 0) {
+        b_u16(m, 0x0010); b_u16(m, cx->alpn_len + 2); b_u16(m, cx->alpn_len); buf_put(m, cx->alpn, cx->alpn_len);
+    }
+    b_end16(m, ep);
+    b_end24(m, lp);
+    hs_send(t, m);
+    buf_free(m);
+}
+
+static fn c_server_hello(t: *Tls, body: *u8, n: int, raw: *u8, rawn: int) -> int {
+    var r: Rd; var ex: Rd; var e: Rd;
+    rd_init(&r, body, n);
+    if (rd_u16(&r) != 0x0303) { return tls_fail(t, A_ILLEGAL_PARAM); }
+    let rnd = rd_bytes(&r, 32);
+    let sl = rd_u8(&r);
+    let sid = rd_bytes(&r, sl);
+    let suite = rd_u16(&r);
+    let comp = rd_u8(&r);
+    rd_sub(&r, rd_u16(&r), &ex);
+    if (r.bad != 0 || rd_left(&r) != 0) { return tls_fail(t, A_DECODE); }
+    // HelloRetryRequest magic
+    var hrr: u8[32] = [0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C];
+    if (kct_eq(rnd, &hrr[0], 32) != 0) { return tls_fail(t, A_HANDSHAKE_FAIL); }     // we only offer x25519
+    if (sl != 32 || kct_eq(sid, t->sec + O_SID, 32) == 0) { return tls_fail(t, A_ILLEGAL_PARAM); }
+    if (suite_enabled(t->ctx, suite) == 0 || comp != 0) { return tls_fail(t, A_ILLEGAL_PARAM); }
+    suite_set(t, suite);
+    var ver = 0; var kx: *u8 = null;
+    while (rd_left(&ex) > 0) {
+        let et = rd_u16(&ex);
+        rd_sub(&ex, rd_u16(&ex), &e);
+        if (ex.bad != 0) { return tls_fail(t, A_DECODE); }
+        if (et == 0x002b) { ver = rd_u16(&e); if (rd_left(&e) != 0) { return tls_fail(t, A_DECODE); } }
+        else if (et == 0x0033) {
+            if (rd_u16(&e) != 0x001d || rd_u16(&e) != 32) { return tls_fail(t, A_ILLEGAL_PARAM); }
+            kx = rd_bytes(&e, 32);
+            if (e.bad != 0 || rd_left(&e) != 0) { return tls_fail(t, A_DECODE); }
+        } else { return tls_fail(t, A_ILLEGAL_PARAM); }    // unsolicited extension
+    }
+    if (ver != 0x0304) { return tls_fail(t, A_VERSION); }
+    if (kx == null) { return tls_fail(t, A_MISSING_EXT); }
+    var shared: u8[32];
+    x25519(&shared[0], t->sec + O_PRIV, kx);
+    var acc = 0;
+    for (i in 0..32) { acc = acc | shared[i]; }
+    if (acc == 0) { return tls_fail(t, A_ILLEGAL_PARAM); }   // low-order point
+    tr_add(t, raw, rawn);
+    schedule_handshake(t, &shared[0]);
+    kwipe(&shared[0], 32);
+    install_read(t, t->sec + O_SHT);
+    install_write(t, t->sec + O_CHT);
+    // the first write above would encrypt: ClientHello already went out in plaintext, fine
+    t->state = ST_C_WAIT_EE;
+    return 0;
+}
+
+static fn alpn_pick(t: *Tls, body: *Rd) -> int {             // EE ALPN: list of exactly one protocol
+    var l: Rd;
+    rd_sub(body, rd_u16(body), &l);
+    let pl = rd_u8(&l);
+    let p = rd_bytes(&l, pl);
+    if (body->bad != 0 || l.bad != 0 || rd_left(&l) != 0 || pl == 0) { return 0; }
+    // must be one we offered
+    let cx = t->ctx;
+    var pos = 0; var found = 0;
+    while (pos < cx->alpn_len) {
+        let ln: int = cx->alpn[pos];
+        if (ln == pl && kct_eq(cx->alpn + pos + 1, p, pl) != 0) { found = 1; }
+        pos += 1 + ln;
+    }
+    if (found == 0) { return 0; }
+    t->alpn_sel = kalloc(pl); kmemcpy(t->alpn_sel, p, pl); t->alpn_sel_len = pl;
+    return 1;
+}
+
+static fn c_finish_handshake(t: *Tls) -> int {
+    // server Finished verified and in the transcript; derive application secrets, send our flight
+    schedule_application(t);
+    if (t->got_cert_req != 0) {
+        let cx = t->ctx;
+        var ctxb: u8[1];
+        send_certificate(t, &ctxb[0], 0);
+        if (cx->nchain > 0 && cx->have_key != 0) { send_cert_verify(t, 0); }
+    }
+    send_ccs(t);
+    send_finished(t, t->sec + O_CHT);
+    install_write(t, t->sec + O_CAP);
+    install_read(t, t->sec + O_SAP);
+    t->state = ST_CONNECTED;
+    return 0;
+}
+
+static fn c_handle(t: *Tls, typ: int, body: *u8, n: int, raw: *u8, rawn: int) -> int {
+    var r: Rd; var ex: Rd; var e: Rd;
+    let st = t->state;
+    if (st == ST_C_WAIT_SH) {
+        if (typ != 2) { return tls_fail(t, A_UNEXPECTED); }
+        return c_server_hello(t, body, n, raw, rawn);
+    }
+    if (st == ST_C_WAIT_EE) {
+        if (typ != 8) { return tls_fail(t, A_UNEXPECTED); }
+        rd_init(&r, body, n);
+        rd_sub(&r, rd_u16(&r), &ex);
+        if (r.bad != 0 || rd_left(&r) != 0) { return tls_fail(t, A_DECODE); }
+        while (rd_left(&ex) > 0) {
+            let et = rd_u16(&ex);
+            rd_sub(&ex, rd_u16(&ex), &e);
+            if (ex.bad != 0) { return tls_fail(t, A_DECODE); }
+            if (et == 0x0010) { if (alpn_pick(t, &e) == 0) { return tls_fail(t, A_NO_APP_PROTO); } }
+        }
+        tr_add(t, raw, rawn);
+        t->state = ST_C_WAIT_CERT_CR;
+        return 0;
+    }
+    if (st == ST_C_WAIT_CERT_CR && typ == 13) {
+        rd_init(&r, body, n);
+        let cl = rd_u8(&r);
+        let cptr = rd_bytes(&r, cl);
+        if (r.bad != 0) { return tls_fail(t, A_DECODE); }
+        t->creq_ctx_len = cl; t->got_cert_req = 1;
+        tr_add(t, raw, rawn);
+        t->state = ST_C_WAIT_CERT;
+        return 0;
+    }
+    if (st == ST_C_WAIT_CERT_CR || st == ST_C_WAIT_CERT) {
+        if (typ != 11) { return tls_fail(t, A_UNEXPECTED); }
+        if (st == ST_C_WAIT_CERT_CR) { t->creq_ctx_len = 0; }
+        let a = parse_certificate(t, body, n);
+        if (a != 0) { return tls_fail(t, a); }
+        if (t->npeer == 0) { return tls_fail(t, A_DECODE); }
+        tr_add(t, raw, rawn);
+        t->state = ST_C_WAIT_CV;
+        return 0;
+    }
+    if (st == ST_C_WAIT_CV) {
+        if (typ != 15) { return tls_fail(t, A_UNEXPECTED); }
+        rd_init(&r, body, n);
+        let scheme = rd_u16(&r);
+        let sl = rd_u16(&r);
+        let sig = rd_bytes(&r, sl);
+        if (r.bad != 0 || rd_left(&r) != 0) { return tls_fail(t, A_DECODE); }
+        let leaf = t->peer_chain[0] as *X509;
+        let ct = buf_new();
+        cv_content(t, 1, ct);
+        var ok = cv_verify(scheme, leaf, ct->p, ct->len, sig, sl);
+        buf_free(ct);
+        if (ok == 0) { return tls_fail(t, A_DECRYPT); }
+        let a = verify_peer_chain(t, 1);
+        if (a != 0) { return tls_fail(t, a); }
+        t->peer_leaf_ok = 1;
+        tr_add(t, raw, rawn);
+        t->state = ST_C_WAIT_FIN;
+        return 0;
+    }
+    if (st == ST_C_WAIT_FIN) {
+        if (typ != 20 || n != t->hl) { return tls_fail(t, typ != 20 ? A_UNEXPECTED : A_DECODE); }
+        var v: u8[64];
+        finished_data(t, t->sec + O_SHT, &v[0]);
+        if (kct_eq(&v[0], body, t->hl) == 0) { return tls_fail(t, A_DECRYPT); }
+        tr_add(t, raw, rawn);
+        return c_finish_handshake(t);
+    }
+    if (st == ST_CONNECTED) {
+        if (typ == 4) { return 0; }                          // NewSessionTicket: no resumption support, ignore
+        if (typ == 24) { return handle_key_update(t, body, n); }
+        return tls_fail(t, A_UNEXPECTED);
+    }
+    return tls_fail(t, A_UNEXPECTED);
+}
+
+static fn handle_key_update(t: *Tls, body: *u8, n: int) -> int {
+    if (n != 1 || body[0] > 1) { return tls_fail(t, A_DECODE); }
+    var ns: u8[64];
+    label(t, t->sec + O_RTS, "traffic upd", null, 0, &ns[0], t->hl);
+    install_read(t, &ns[0]);
+    kwipe(&ns[0], 64);
+    if (body[0] == 1) { send_key_update(t, 0); }
+    return 0;
+}
+
+// ============================================================ server
+static fn alpn_select_server(t: *Tls, offered: *Rd) {       // offered: body of the ALPN extension
+    let cx = t->ctx;
+    var l: Rd;
+    if (cx->alpn_len == 0) { return; }
+    rd_sub(offered, rd_u16(offered), &l);
+    // first protocol of ours (in our preference order) that the client offered
+    var pos = 0;
+    while (pos < cx->alpn_len) {
+        let ln: int = cx->alpn[pos];
+        var q = 0;
+        while (q < l.end) {
+            let cl: int = l.p[q];
+            if (cl == ln && kct_eq(l.p + q + 1, cx->alpn + pos + 1, ln) != 0) {
+                t->alpn_sel = kalloc(ln); kmemcpy(t->alpn_sel, cx->alpn + pos + 1, ln); t->alpn_sel_len = ln;
+                return;
+            }
+            q += 1 + cl;
+        }
+        pos += 1 + ln;
+    }
+}
+
+static fn s_client_hello(t: *Tls, body: *u8, n: int, raw: *u8, rawn: int) -> int {
+    var r: Rd; var cs: Rd; var ex: Rd; var e: Rd; var l2: Rd;
+    let cx = t->ctx;
+    rd_init(&r, body, n);
+    let lv = rd_u16(&r);
+    rd_bytes(&r, 32);
+    let sl = rd_u8(&r);
+    let sid = rd_bytes(&r, sl);
+    rd_sub(&r, rd_u16(&r), &cs);
+    let cml = rd_u8(&r);
+    let cm = rd_bytes(&r, cml);
+    rd_sub(&r, rd_u16(&r), &ex);
+    if (r.bad != 0 || rd_left(&r) != 0 || sl > 32 || lv < 0x0301) { return tls_fail(t, A_DECODE); }
+    if (cml != 1 || cm[0] != 0) { return tls_fail(t, A_ILLEGAL_PARAM); }
+    var has13 = 0; var kx: *u8 = null; var has_x25519_group = 0; var has_ed = 0; var has_sigalgs = 0;
+    var sni_p: *u8 = null; var sni_n = 0;
+    var alpn_start = -1; var alpn_len = 0;
+    t->client_wants_cert = 0;
+    while (rd_left(&ex) > 0) {
+        let et = rd_u16(&ex);
+        let el = rd_u16(&ex);
+        let ep = rd_bytes(&ex, el);
+        if (ex.bad != 0) { return tls_fail(t, A_DECODE); }
+        rd_init(&e, ep, el);
+        if (et == 0x002b) {
+            rd_sub(&e, rd_u8(&e), &l2);
+            while (rd_left(&l2) > 0) { if (rd_u16(&l2) == 0x0304) { has13 = 1; } }
+            if (e.bad != 0 || l2.bad != 0) { return tls_fail(t, A_DECODE); }
+        } else if (et == 0x000a) {
+            rd_sub(&e, rd_u16(&e), &l2);
+            while (rd_left(&l2) > 0) { if (rd_u16(&l2) == 0x001d) { has_x25519_group = 1; } }
+        } else if (et == 0x000d) {
+            has_sigalgs = 1;
+            rd_sub(&e, rd_u16(&e), &l2);
+            while (rd_left(&l2) > 0) { if (rd_u16(&l2) == 0x0807) { has_ed = 1; } }
+        } else if (et == 0x0033) {
+            rd_sub(&e, rd_u16(&e), &l2);
+            while (rd_left(&l2) > 0) {
+                let g = rd_u16(&l2);
+                let kl = rd_u16(&l2);
+                let kp = rd_bytes(&l2, kl);
+                if (l2.bad != 0) { return tls_fail(t, A_DECODE); }
+                if (g == 0x001d && kl == 32 && kx == null) { kx = kp; }
+            }
+        } else if (et == 0x0000) {
+            rd_sub(&e, rd_u16(&e), &l2);
+            if (rd_u8(&l2) == 0) { let nl = rd_u16(&l2); sni_p = rd_bytes(&l2, nl); sni_n = nl; if (l2.bad != 0) { sni_p = null; sni_n = 0; } }
+        } else if (et == 0x0010) { alpn_start = ep as int; alpn_len = el; }
+    }
+    if (has13 == 0) { return tls_fail(t, A_VERSION); }
+    if (has_sigalgs == 0) { return tls_fail(t, A_MISSING_EXT); }
+    if (cx->nchain == 0 || cx->have_key == 0) { return tls_fail(t, A_INTERNAL); }
+    if (has_ed == 0) { return tls_fail(t, A_HANDSHAKE_FAIL); }
+    // cipher suite: client's preference among ours
+    var chosen = 0;
+    var cs2: Rd; cs2.p = cs.p; cs2.pos = 0; cs2.end = cs.end; cs2.bad = 0;
+    while (rd_left(&cs2) >= 2 && chosen == 0) { let s = rd_u16(&cs2); if (suite_enabled(cx, s) != 0) { chosen = s; } }
+    if (t->hrr_done != 0) { if (chosen != t->suite) { return tls_fail(t, A_ILLEGAL_PARAM); } }
+    if (chosen == 0) { return tls_fail(t, A_HANDSHAKE_FAIL); }
+    suite_set(t, chosen);
+    t->sid_len = sl;
+    if (sl > 0) { kmemcpy(t->sec + O_SID, sid, sl); }
+    if (sni_p != null && t->sni == null) { t->sni = kalloc(sni_n); kmemcpy(t->sni, sni_p, sni_n); t->sni_len = sni_n; }
+    if (alpn_start >= 0) { var ar: Rd; rd_init(&ar, alpn_start as *u8, alpn_len); alpn_select_server(t, &ar); if (t->alpn_sel == null && cx->alpn_len > 0) { return tls_fail(t, A_NO_APP_PROTO); } }
+
+    if (kx == null) {
+        if (has_x25519_group == 0 || t->hrr_done != 0) { return tls_fail(t, A_HANDSHAKE_FAIL); }
+        // HelloRetryRequest: transcript becomes message_hash(ClientHello1)
+        var h1: u8[64];
+        hash_oneshot(t->alg, raw, rawn, &h1[0]);
+        buf_clear(t->tr);
+        b_u8(t->tr, 254); b_u24(t->tr, t->hl); buf_put(t->tr, &h1[0], t->hl);
+        let m = buf_new();
+        b_u8(m, 2);
+        let lp = b_begin24(m);
+        b_u16(m, 0x0303);
+        var hrr: u8[32] = [0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C];
+        buf_put(m, &hrr[0], 32);
+        b_u8(m, sl); buf_put(m, t->sec + O_SID, sl);
+        b_u16(m, chosen); b_u8(m, 0);
+        let xp = b_begin16(m);
+        b_u16(m, 0x002b); b_u16(m, 2); b_u16(m, 0x0304);
+        b_u16(m, 0x0033); b_u16(m, 2); b_u16(m, 0x001d);
+        b_end16(m, xp); b_end24(m, lp);
+        hs_send(t, m);
+        buf_free(m);
+        if (sl > 0) { send_ccs(t); }
+        t->hrr_done = 1;
+        t->state = ST_S_WAIT_CH2;
+        return 0;
+    }
+    tr_add(t, raw, rawn);
+    // ephemeral key + ServerHello
+    if (os_random(t->sec + O_PRIV, 32) == 0 || os_random(t->sec + O_RAND, 32) == 0) { return tls_fail(t, A_INTERNAL); }
+    x25519_base(t->sec + O_PUB, t->sec + O_PRIV);
+    var shared: u8[32];
+    x25519(&shared[0], t->sec + O_PRIV, kx);
+    var acc = 0;
+    for (i in 0..32) { acc = acc | shared[i]; }
+    if (acc == 0) { return tls_fail(t, A_ILLEGAL_PARAM); }
+    let m = buf_new();
+    b_u8(m, 2);
+    let lp = b_begin24(m);
+    b_u16(m, 0x0303); buf_put(m, t->sec + O_RAND, 32);
+    b_u8(m, sl); buf_put(m, t->sec + O_SID, sl);
+    b_u16(m, chosen); b_u8(m, 0);
+    let xp = b_begin16(m);
+    b_u16(m, 0x002b); b_u16(m, 2); b_u16(m, 0x0304);
+    b_u16(m, 0x0033); b_u16(m, 36); b_u16(m, 0x001d); b_u16(m, 32); buf_put(m, t->sec + O_PUB, 32);
+    b_end16(m, xp); b_end24(m, lp);
+    hs_send(t, m);                                           // plaintext (w_enc still 0)
+    buf_free(m);
+    if (sl > 0 && t->hrr_done == 0) { send_ccs(t); }
+    schedule_handshake(t, &shared[0]);
+    kwipe(&shared[0], 32);
+    install_write(t, t->sec + O_SHT);
+    install_read(t, t->sec + O_CHT);
+    // EncryptedExtensions
+    let ee = buf_new();
+    b_u8(ee, 8);
+    let ep2 = b_begin24(ee);
+    let xp2 = b_begin16(ee);
+    if (t->alpn_sel != null) {
+        b_u16(ee, 0x0010); b_u16(ee, t->alpn_sel_len + 3); b_u16(ee, t->alpn_sel_len + 1);
+        b_u8(ee, t->alpn_sel_len); buf_put(ee, t->alpn_sel, t->alpn_sel_len);
+    }
+    b_end16(ee, xp2); b_end24(ee, ep2);
+    hs_send(t, ee);
+    buf_free(ee);
+    let want_cert = (cx->flags & (F_REQUEST_CLIENT_CERT | F_REQUIRE_CLIENT_CERT)) != 0 ? 1 : 0;
+    if (want_cert != 0) {
+        let cr = buf_new();
+        b_u8(cr, 13);
+        let cp = b_begin24(cr);
+        b_u8(cr, 0);
+        let sp = b_begin16(cr);
+        b_u16(cr, 0x000d); b_u16(cr, 2 + 2 * NSIGALGS); b_u16(cr, 2 * NSIGALGS);
+        for (i in 0..NSIGALGS) { b_u16(cr, SIGALGS[i]); }
+        b_end16(cr, sp); b_end24(cr, cp);
+        hs_send(t, cr);
+        buf_free(cr);
+    }
+    var cctx: u8[1];
+    send_certificate(t, &cctx[0], 0);
+    send_cert_verify(t, 1);
+    send_finished(t, t->sec + O_SHT);
+    schedule_application(t);
+    install_write(t, t->sec + O_SAP);
+    t->creq_ctx_len = 0;
+    t->state = want_cert != 0 ? ST_S_WAIT_CCERT : ST_S_WAIT_FIN;
+    t->client_wants_cert = want_cert;
+    return 0;
+}
+
+static fn s_handle(t: *Tls, typ: int, body: *u8, n: int, raw: *u8, rawn: int) -> int {
+    var r: Rd;
+    let st = t->state;
+    let cx = t->ctx;
+    if (st == ST_S_WAIT_CH || st == ST_S_WAIT_CH2) {
+        if (typ != 1) { return tls_fail(t, A_UNEXPECTED); }
+        return s_client_hello(t, body, n, raw, rawn);
+    }
+    if (st == ST_S_WAIT_CCERT) {
+        if (typ != 11) { return tls_fail(t, A_UNEXPECTED); }
+        // empty certificate list?
+        if (n >= 4 && body[0] == 0 && body[1] == 0 && body[2] == 0 && body[3] == 0 && n == 4) {
+            if ((cx->flags & F_REQUIRE_CLIENT_CERT) != 0) { return tls_fail(t, A_CERT_REQUIRED); }
+            tr_add(t, raw, rawn);
+            t->state = ST_S_WAIT_FIN;
+            return 0;
+        }
+        let a = parse_certificate(t, body, n);
+        if (a != 0) { return tls_fail(t, a); }
+        if (t->npeer == 0) { return tls_fail(t, A_DECODE); }
+        tr_add(t, raw, rawn);
+        t->state = ST_S_WAIT_CCV;
+        return 0;
+    }
+    if (st == ST_S_WAIT_CCV) {
+        if (typ != 15) { return tls_fail(t, A_UNEXPECTED); }
+        rd_init(&r, body, n);
+        let scheme = rd_u16(&r);
+        let sl = rd_u16(&r);
+        let sig = rd_bytes(&r, sl);
+        if (r.bad != 0 || rd_left(&r) != 0) { return tls_fail(t, A_DECODE); }
+        let leaf = t->peer_chain[0] as *X509;
+        let ct = buf_new();
+        cv_content(t, 0, ct);
+        let ok = cv_verify(scheme, leaf, ct->p, ct->len, sig, sl);
+        buf_free(ct);
+        if (ok == 0) { return tls_fail(t, A_DECRYPT); }
+        let a = verify_peer_chain(t, 2);
+        if (a != 0) { return tls_fail(t, a); }
+        t->peer_leaf_ok = 1;
+        tr_add(t, raw, rawn);
+        t->state = ST_S_WAIT_FIN;
+        return 0;
+    }
+    if (st == ST_S_WAIT_FIN) {
+        if (typ != 20 || n != t->hl) { return tls_fail(t, typ != 20 ? A_UNEXPECTED : A_DECODE); }
+        var v: u8[64];
+        finished_data(t, t->sec + O_CHT, &v[0]);
+        if (kct_eq(&v[0], body, t->hl) == 0) { return tls_fail(t, A_DECRYPT); }
+        tr_add(t, raw, rawn);
+        install_read(t, t->sec + O_CAP);
+        t->state = ST_CONNECTED;
+        return 0;
+    }
+    if (st == ST_CONNECTED) {
+        if (typ == 24) { return handle_key_update(t, body, n); }
+        return tls_fail(t, A_UNEXPECTED);
+    }
+    return tls_fail(t, A_UNEXPECTED);
+}
+
+// ============================================================ record processing
+static fn process_handshake(t: *Tls) -> int {
+    while (t->hsb->len >= 4) {
+        let typ: int = t->hsb->p[0];
+        let ln = ld24be(t->hsb->p + 1);
+        if (ln > 262144) { return tls_fail(t, A_OVERFLOW); }
+        if (t->hsb->len < 4 + ln) { return 0; }
+        // copy out so the buffer can be consumed while handlers run
+        let msg = kalloc(4 + ln);
+        kmemcpy(msg, t->hsb->p, 4 + ln);
+        buf_consume(t->hsb, 4 + ln);
+        let r = t->is_server != 0 ? s_handle(t, typ, msg + 4, ln, msg, 4 + ln) : c_handle(t, typ, msg + 4, ln, msg, 4 + ln);
+        kfree(msg as int);
+        if (r < 0) { return r; }
+        if (t->state == ST_FAILED) { return -t->err; }
+    }
+    return 0;
+}
+
+static fn process_records(t: *Tls) -> int {
+    while (t->inb->len >= 5 && t->state != ST_FAILED && t->state != ST_CLOSED) {
+        let typ: int = t->inb->p[0];
+        let ver = ld16be(t->inb->p + 1);
+        let ln = ld16be(t->inb->p + 3);
+        if (typ < 20 || typ > 23 || (ver >> 8) != 3) { return tls_fail(t, A_UNEXPECTED); }
+        if (ln > 16384 + 256 || (t->r_enc == 0 && ln > 16384)) { return tls_fail(t, A_OVERFLOW); }
+        if (t->inb->len < 5 + ln) { return 0; }
+        var ityp = typ;
+        var plain: *u8 = t->inb->p + 5;
+        var plen = ln;
+        var tmp: *u8 = null;
+        if (typ == 20) {
+            if (ln != 1 || t->inb->p[5] != 1 || t->ccs_seen >= 2 || t->state == ST_CONNECTED) { return tls_fail(t, A_UNEXPECTED); }
+            t->ccs_seen++;
+            buf_consume(t->inb, 5 + ln);
+            continue;
+        }
+        if (t->r_enc != 0) {
+            if (typ != 23 || ln < 17) { return tls_fail(t, typ != 23 ? A_UNEXPECTED : A_BAD_MAC); }
+            tmp = kalloc(ln);
+            var nonce: u8[12];
+            make_nonce(t->ks + 96, t->rseq, &nonce[0]);
+            if (aead_open(t, t->ks + 64, &nonce[0], t->inb->p, 5, t->inb->p + 5, ln, tmp) == 0) {
+                kfree(tmp as int);
+                return tls_fail(t, A_BAD_MAC);
+            }
+            t->rseq++;
+            plen = ln - 16;
+            while (plen > 0 && tmp[plen - 1] == 0) { plen--; }
+            if (plen == 0) { kfree(tmp as int); return tls_fail(t, A_UNEXPECTED); }
+            ityp = tmp[plen - 1];
+            plen--;
+            plain = tmp;
+        }
+        var r = 0;
+        if (ityp == 22) {
+            if (plen == 0) { r = tls_fail(t, A_UNEXPECTED); }
+            else { buf_put(t->hsb, plain, plen); }
+        } else if (ityp == 23) {
+            if (t->state != ST_CONNECTED || t->r_enc == 0) { r = tls_fail(t, A_UNEXPECTED); }
+            else { buf_put(t->appb, plain, plen); }
+        } else if (ityp == 21) {
+            if (plen != 2) { r = tls_fail(t, A_DECODE); }
+            else if (plain[1] == 0) { t->peer_closed = 1; t->state = ST_CLOSED; }
+            else { t->err = 0x100 | plain[1]; t->state = ST_FAILED; r = -(0x100 | plain[1]); }
+        } else { r = tls_fail(t, A_UNEXPECTED); }
+        if (tmp != null) { kfree_wipe(tmp, ln); }
+        buf_consume(t->inb, 5 + ln);
+        if (r < 0) { return r; }
+        if (ityp == 22) { r = process_handshake(t); if (r < 0) { return r; } }
+    }
+    return 0;
+}
+
+// ============================================================ public (internal) API
+static fn ctx_new() -> *Ctx {
+    let c = alloc(sizeof(Ctx)) as *Ctx;
+    c->seed = kalloc(32);
+    return c;
+}
+static fn ctx_free(c: *Ctx) {
+    if (c == null) { return; }
+    for (i in 0..c->ntrust) { x509_free(c->trust[i] as *X509); }
+    for (i in 0..c->nchain) { x509_free(c->chain[i] as *X509); }
+    if (c->trust != null) { kfree(c->trust as int); }
+    if (c->chain != null) { kfree(c->chain as int); }
+    if (c->alpn != null) { kfree(c->alpn as int); }
+    kfree_wipe(c->seed, 32);
+    kfree(c as int);
+}
+static fn ctx_add_trust(c: *Ctx, der: *u8, n: int) -> int {
+    let x = x509_new(der, n);
+    if (x == null) { return 0; }
+    if (c->ntrust == c->trust_cap) {
+        let nc = c->trust_cap == 0 ? 16 : c->trust_cap * 2;
+        let np = alloc(nc * 8) as *int;
+        for (i in 0..c->ntrust) { np[i] = c->trust[i]; }
+        if (c->trust != null) { kfree(c->trust as int); }
+        c->trust = np; c->trust_cap = nc;
+    }
+    c->trust[c->ntrust] = x as int; c->ntrust++;
+    return 1;
+}
+static fn ctx_add_chain(c: *Ctx, der: *u8, n: int) -> int {
+    let x = x509_new(der, n);
+    if (x == null) { return 0; }
+    if (c->nchain == c->chain_cap) {
+        let nc = c->chain_cap == 0 ? 4 : c->chain_cap * 2;
+        let np = alloc(nc * 8) as *int;
+        for (i in 0..c->nchain) { np[i] = c->chain[i]; }
+        if (c->chain != null) { kfree(c->chain as int); }
+        c->chain = np; c->chain_cap = nc;
+    }
+    c->chain[c->nchain] = x as int; c->nchain++;
+    return 1;
+}
+static fn ctx_pem(c: *Ctx, pem: *u8, n: int, as_trust: int) -> int {
+    var pos = 0; var cnt = 0;
+    var out: int[1];
+    while (1) {
+        let m = pem_next(pem, n, &pos, "CERTIFICATE", 11, &out[0]);
+        if (m < 0) { break; }
+        let der = out[0] as *u8;
+        let ok = as_trust != 0 ? ctx_add_trust(c, der, m) : ctx_add_chain(c, der, m);
+        kfree(der as int);
+        if (ok != 0) { cnt++; }
+    }
+    return cnt;
+}
+
+static fn tls_new(c: *Ctx, is_server: int, host: *u8, hlen: int) -> *Tls {
+    let t = alloc(sizeof(Tls)) as *Tls;
+    t->ctx = c; t->is_server = is_server;
+    t->sec = kalloc(SEC_SIZE); t->ks = kalloc(128);
+    t->tr = buf_new(); t->inb = buf_new(); t->outb = buf_new(); t->hsb = buf_new(); t->appb = buf_new();
+    suite_set(t, 0x1303);
+    if (host != null && hlen > 0) { t->host = kalloc(hlen); kmemcpy(t->host, host, hlen); t->host_len = hlen; }
+    t->state = is_server != 0 ? ST_S_WAIT_CH : ST_C_WAIT_SH;
+    return t;
+}
+static fn tls_free(t: *Tls) {
+    if (t == null) { return; }
+    free_peer(t);
+    kfree_wipe(t->sec, SEC_SIZE); kfree_wipe(t->ks, 128);
+    buf_free(t->tr); buf_free(t->inb); buf_free(t->outb); buf_free(t->hsb); buf_free(t->appb);
+    if (t->host != null) { kfree(t->host as int); }
+    if (t->alpn_sel != null) { kfree(t->alpn_sel as int); }
+    if (t->sni != null) { kfree(t->sni as int); }
+    kfree(t as int);
+}
+// client: produce ClientHello. Returns 0 or a negative error.
+static fn tls_start(t: *Tls) -> int {
+    if (t->is_server != 0) { return 0; }
+    if (os_random(t->sec + O_PRIV, 32) == 0 || os_random(t->sec + O_RAND, 32) == 0 || os_random(t->sec + O_SID, 32) == 0) { return tls_fail(t, A_INTERNAL); }
+    x25519_base(t->sec + O_PUB, t->sec + O_PRIV);
+    suite_set(t, 0x1303);
+    t->suite = 0; t->alg = 0; t->hl = 32;                    // ClientHello transcript hash is decided after ServerHello
+    build_client_hello(t);
+    return 0;
+}
+static fn tls_feed(t: *Tls, d: *u8, n: int) -> int {
+    if (t->state == ST_FAILED) { return -t->err; }
+    if (n > 0) { buf_put(t->inb, d, n); }
+    return process_records(t);
+}
+static fn tls_take(t: *Tls, out: *u8, cap: int) -> int {
+    let n = t->outb->len < cap ? t->outb->len : cap;
+    kmemcpy(out, t->outb->p, n);
+    buf_consume(t->outb, n);
+    return n;
+}
+static fn tls_read(t: *Tls, out: *u8, cap: int) -> int {
+    if (t->appb->len == 0) {
+        if (t->state == ST_FAILED) { return -2; }
+        if (t->state == ST_CLOSED) { return -1; }
+        return 0;
+    }
+    let n = t->appb->len < cap ? t->appb->len : cap;
+    kmemcpy(out, t->appb->p, n);
+    buf_consume(t->appb, n);
+    return n;
+}
+static fn tls_write(t: *Tls, d: *u8, n: int) -> int {
+    if (t->state != ST_CONNECTED || t->sent_close != 0) { return -1; }
+    rec_write(t, 23, d, n);
+    return n;
+}
+static fn tls_close(t: *Tls) -> int {
+    if (t->sent_close != 0) { return 0; }
+    t->sent_close = 1;
+    if (t->state == ST_FAILED) { return 0; }
+    send_alert(t, A_CLOSE);
+    return 0;
+}
