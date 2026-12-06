@@ -84,8 +84,8 @@ sh tests/run.sh           # full test + interop + fuzz suite
 This directory is a `kcs` package (`kcs.toml`, name `ktls`).
 
 ```sh
-kcs install                 # run inside this directory: copies the package into ~/.kcs/packages/ktls/1.2.0 (KCS_HOME moves the store)
-kcs list                    # ktls 1.2.0*
+kcs install https://github.com/DivyanshuSinha136/KTLS@1.2.0
+kcs list     # ktls 1.2.0*
 ```
 
 Use it from any KingCobra program, anywhere, without `-I`:
